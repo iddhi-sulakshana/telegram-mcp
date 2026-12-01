@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { ReleaseInfo } from './release'
@@ -118,14 +118,28 @@ function readLock(path: string): { pid: number | null } | null {
   return { pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null }
 }
 
-/** Creates the lock only if it doesn't exist. False when it does. */
+/** A temp file holding `pid` in full, to be put in place as the lock in one step. The caller removes it. */
+function writeLockTemp(path: string, pid: number): string {
+  const tmp = `${path}.${process.pid}.tmp`
+  writeFileSync(tmp, `${pid}\n`, { mode: 0o600 })
+  return tmp
+}
+
+/**
+ * Creates the lock only if it doesn't exist. False when it does. The pid is written to a temp file
+ * first and the file linked into place, so the lock never exists without its pid in it (a reader
+ * that saw it empty would take it for stale).
+ */
 function createLock(path: string, pid: number): boolean {
+  const tmp = writeLockTemp(path, pid)
   try {
-    writeFileSync(path, `${pid}\n`, { flag: 'wx', mode: 0o600 })
+    linkSync(tmp, path)
     return true
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false
     throw e
+  } finally {
+    rmSync(tmp, { force: true })
   }
 }
 
@@ -176,9 +190,12 @@ export function acquireLock(home: string, pid = process.pid, alive: (pid: number
     if (!unclaim) return null
     try {
       if (readLock(path)?.pid === held.pid) {
-        const tmp = `${path}.${process.pid}.tmp`
-        writeFileSync(tmp, `${pid}\n`, { mode: 0o600 })
-        renameSync(tmp, path)
+        const tmp = writeLockTemp(path, pid)
+        try {
+          renameSync(tmp, path)
+        } finally {
+          rmSync(tmp, { force: true })
+        }
         return release
       }
     } finally {
@@ -186,4 +203,10 @@ export function acquireLock(home: string, pid = process.pid, alive: (pid: number
     }
   }
   return null
+}
+
+/** True while an update is running: update.lock holds a pid that is alive. Takes nothing and changes nothing. */
+export function lockHeld(home: string, alive: (pid: number) => boolean = pidAlive): boolean {
+  const held = readLock(join(home, LOCK))
+  return held !== null && held.pid !== null && alive(held.pid)
 }

@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Worker } from 'node:worker_threads'
 import type { ReleaseInfo } from '../src/update/release'
-import { acquireLock, readCheckState, readProgress, writeCheckState, writeProgress, type CheckState, type UpdateProgress } from '../src/update/state'
+import { acquireLock, lockHeld, readCheckState, readProgress, writeCheckState, writeProgress, type CheckState, type UpdateProgress } from '../src/update/state'
 
 let home: string
 beforeEach(() => {
@@ -115,6 +116,8 @@ describe('update.lock', () => {
     expect(release).toBeFunction()
     expect(readFileSync(lockPath(), 'utf8').trim()).toBe('4242')
     if (process.platform !== 'win32') expect(mode(lockPath())).toBe(0o600)
+    // No temp file is left behind.
+    expect(readdirSync(home)).toEqual(['update.lock'])
   })
 
   test('uses this process and a real liveness check by default', () => {
@@ -130,6 +133,7 @@ describe('update.lock', () => {
     writeFileSync(lockPath(), '999999\n')
     expect(acquireLock(home, 1, () => true)).toBeNull()
     expect(readFileSync(lockPath(), 'utf8').trim()).toBe('999999')
+    expect(readdirSync(home)).toEqual(['update.lock'])
   })
 
   test('a lock held by a dead pid is taken over', () => {
@@ -190,6 +194,48 @@ describe('update.lock', () => {
     expect(readdirSync(home)).toEqual(['update.lock'])
   })
 
+  test('a lock is never seen without its pid, even by a process reading while it is taken', async () => {
+    // A reader on its own thread polls the lock while we take and give it up over and over. It must
+    // never find the file empty: a half-written lock would look stale and be taken from under us.
+    const readerDir = mkdtempSync(join(tmpdir(), 'tgmcp-update-reader-'))
+    try {
+      const script = join(readerDir, 'reader.mjs')
+      writeFileSync(
+        script,
+        `import { readFileSync } from 'node:fs'
+import { parentPort, workerData } from 'node:worker_threads'
+const stop = new Int32Array(workerData.stop)
+let reads = 0
+let empty = 0
+parentPort.postMessage('ready')
+while (Atomics.load(stop, 0) === 0) {
+  let text
+  try { text = readFileSync(workerData.path, 'utf8') } catch { continue }
+  reads++
+  if (!/^\\d+\\n$/.test(text)) empty++
+}
+parentPort.postMessage({ reads, empty })
+`,
+      )
+      const stop = new Int32Array(new SharedArrayBuffer(4))
+      const reader = new Worker(script, { workerData: { path: lockPath(), stop: stop.buffer } })
+      const next = () => new Promise<unknown>(resolve => reader.once('message', resolve))
+      await next() // the reader is polling
+      for (let i = 0; i < 3000; i++) {
+        const release = acquireLock(home, 4242, () => false)
+        expect(release).toBeFunction()
+        release!()
+      }
+      const done = next()
+      Atomics.store(stop, 0, 1)
+      const result = (await done) as { reads: number; empty: number }
+      await reader.terminate()
+      expect(result.empty).toBe(0)
+    } finally {
+      rmSync(readerDir, { recursive: true, force: true })
+    }
+  })
+
   test('a takeover in progress elsewhere is not interrupted', () => {
     writeFileSync(lockPath(), '999999\n')
     writeFileSync(`${lockPath()}.claim`, '5555\n')
@@ -206,6 +252,49 @@ describe('update.lock', () => {
     utimesSync(claim, old, old)
     expect(acquireLock(home, 4242, () => false)).toBeFunction()
     expect(readFileSync(lockPath(), 'utf8').trim()).toBe('4242')
+    expect(readdirSync(home)).toEqual(['update.lock'])
+  })
+})
+
+describe('lockHeld', () => {
+  const lockPath = () => join(home, 'update.lock')
+
+  test('no lock file means no update is running', () => {
+    expect(lockHeld(home)).toBe(false)
+    expect(lockHeld(join(home, 'not', 'yet'))).toBe(false)
+  })
+
+  test('a lock held by a live pid is held', () => {
+    writeFileSync(lockPath(), '999999\n')
+    expect(lockHeld(home, () => true)).toBe(true)
+  })
+
+  test('a lock held by a dead pid is not held', () => {
+    writeFileSync(lockPath(), '999999\n')
+    expect(lockHeld(home, () => false)).toBe(false)
+  })
+
+  test('a lock with no pid is not held, and the liveness check is not asked', () => {
+    const asked: number[] = []
+    const alive = (pid: number) => !!asked.push(pid)
+    writeFileSync(lockPath(), 'garbage')
+    expect(lockHeld(home, alive)).toBe(false)
+    writeFileSync(lockPath(), '')
+    expect(lockHeld(home, alive)).toBe(false)
+    expect(asked).toEqual([])
+  })
+
+  test('uses a real liveness check by default and sees a lock acquireLock took', () => {
+    const release = acquireLock(home)!
+    expect(lockHeld(home)).toBe(true)
+    release()
+    expect(lockHeld(home)).toBe(false)
+  })
+
+  test('changes nothing: a dead or pid-less lock is left where it is', () => {
+    writeFileSync(lockPath(), '999999\n')
+    lockHeld(home, () => false)
+    expect(readFileSync(lockPath(), 'utf8')).toBe('999999\n')
     expect(readdirSync(home)).toEqual(['update.lock'])
   })
 })
