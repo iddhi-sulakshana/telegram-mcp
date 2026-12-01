@@ -47,13 +47,33 @@ tgmcp mcp-add                     # prints the `claude mcp add` command for your
 tgmcp status
 ```
 
-`tgmcp install` (the launchd agent) is macOS-only. On Linux, run `tgmcp daemon` from a systemd user service (or any way that keeps it running). On Windows, keep `tgmcp daemon` running in a terminal. `tgmcp menubar` starts the menu bar app on macOS and the [tray app](#tray-app-windows) on Windows. Everything else works the same.
+`tgmcp install` (the launchd agent) is macOS-only. On Linux, run `tgmcp daemon` from a systemd user service (or any way that keeps it running). On Windows, `tgmcp menubar` starts the tray app, and the tray app starts `tgmcp daemon` in the background whenever none is running (or keep it running in a terminal yourself; the tray then leaves it alone). `tgmcp menubar` starts the menu bar app on macOS and the [tray app](#tray-app-windows) on Windows. Everything else works the same.
 
-**Upgrading** a release: run the installer again, then `tgmcp install && tgmcp menubar` to restart both on the new version. Each new version is a new program to macOS, so it asks once more whether tgmcp and "Telegram MCP" may use the "telegram-mcp" Keychain item: choose **Always Allow**. **Moving from a checkout to a release**: `tgmcp install` points the launchd agent at whichever `tgmcp` runs it, so check `which tgmcp` (a `bun link` in `~/.bun/bin` may come first on your PATH), then run `tgmcp install`, `tgmcp menubar` and `tgmcp mcp-add` again. Your config, login and secrets stay where they are.
+**Upgrading**: from 1.3.0 on, tgmcp updates itself; see [Updating](#updating). From an older release, run the installer again, then `tgmcp install && tgmcp menubar` to restart both on the new version. Each new version is a new program to macOS, so it asks once more whether tgmcp and "Telegram MCP" may use the "telegram-mcp" Keychain item: choose **Always Allow**. **Moving from a checkout to a release**: `tgmcp install` points the launchd agent at whichever `tgmcp` runs it, so check `which tgmcp` (a `bun link` in `~/.bun/bin` may come first on your PATH), then run `tgmcp install`, `tgmcp menubar` and `tgmcp mcp-add` again. Your config, login and secrets stay where they are.
 
 `tgmcp call <tool> '<json>'` runs any tool as a one-off session, e.g. `tgmcp call telegram_get_rules`. It runs the listed tools only: names starting with `__` are the MCP proxy's own calls (such as the dialog's answer) and are refused.
 
 API credentials come from `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` if set, otherwise the OS keystore (`tgmcp login` saves them there). Get them at https://my.telegram.org → API development tools.
+
+## Updating
+
+```sh
+tgmcp update --check   # say whether a newer release is out; installs nothing
+tgmcp update           # show the release notes, say what updating costs, ask, then install
+tgmcp update --yes     # answer yes when there is no terminal to ask on
+```
+
+The daemon looks for a new release on its own, 3 minutes after it starts and then about every 12 hours, only in a release build. When there is one, the menu bar app (macOS) or the tray app (Windows) shows **tgmcp X.Y.Z is out** with **Update…**, and one notification per version; `tgmcp status` says so too. **Updates** (menu bar) or **Check for updates** (tray) looks now. To turn the automatic check off, set `"updates": { "check": false }` in `config.json`; checking by hand still works.
+
+Nothing installs until you say yes. An update installs `tgmcp` and the app together, then restarts both and checks that both came back on the new version:
+
+- **What it trusts:** the latest release on GitHub (`iddhi-sulakshana/telegram-mcp`) and nothing else; no setting changes where it looks. It downloads the archive for your computer, checks its sha256 against the `.sha256` file published beside it, and installs only a version newer than the one you have. A prerelease is never offered.
+- **What restarting costs:** drafts waiting for approval are dropped (the confirmation says how many wait), and open Claude sessions reconnect by themselves but keep running their old `tgmcp mcp` until they restart or `/mcp` reconnects.
+- **macOS:** the new version is a new program to macOS, so it asks once whether tgmcp and Telegram MCP may use the "telegram-mcp" Keychain item: choose **Always Allow**.
+- **The daemon coming back:** launchd starts it again on macOS, the tray app on Windows, and on Linux a systemd user service with `Restart=on-failure` (or `always`). A daemon you run by hand in a terminal stays stopped, and the update says so.
+- **Going back:** the old version is kept beside the new one, as `tgmcp.previous` and `Telegram MCP.app.previous` on macOS and Linux, or `tgmcp.exe.old` and `TelegramMCPTray.exe.old` on Windows (until the new version has started once). Stop the daemon and the app, move the old files back, and start them again.
+
+A checkout (`bun src/cli.ts`) never updates itself: use `git pull` and `bun install`.
 
 ## Secrets
 
@@ -472,7 +492,7 @@ The icons in the panel are [Lucide](https://lucide.dev) (ISC license), drawn fro
 
 It reads the apps' token from Windows Credential Manager (the `telegram-mcp/ui-token` entry the daemon keeps there), or from the `ui-token` file with `TELEGRAM_MCP_SECRET_STORE=file`. It talks only to 127.0.0.1. Problems it can't show in the panel go to `%LOCALAPPDATA%\TelegramMCPTray\tray.log`.
 
-Nothing supervises the daemon on Windows yet (`tgmcp install` is launchd-only), so keep `tgmcp daemon` running in a terminal. For the same reason the panel has no Restart button.
+**The tray app keeps the daemon running.** `tgmcp install` is launchd-only, so on Windows the tray starts `tgmcp.exe daemon` (from its own folder, in the background, with the same home, port and secret store) whenever the daemon doesn't answer two polls in a row. This is also how the daemon comes back after an update. A daemon that keeps stopping within a minute is started again after 10 s, then 30 s; after the third time the tray gives up and says "The daemon keeps stopping: see daemon.log". A daemon you run in a terminal yourself works as before: the tray sees it and starts nothing. To turn this off, start the tray with `--no-keep-daemon` (or set `TELEGRAM_MCP_KEEP_DAEMON=off`).
 
 ## Development
 

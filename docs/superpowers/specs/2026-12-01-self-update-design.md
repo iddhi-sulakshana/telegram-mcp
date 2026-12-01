@@ -301,7 +301,7 @@ cap.
   after a few quick failures it stops and shows "The daemon keeps stopping: see daemon.log".
 - A daemon the user runs in a terminal is fine: the tray sees it on `/health` and starts nothing. Only
   one daemon can own the port anyway.
-- A switch in the tray's settings turns it off, on by default. (Assistant's call.)
+- `--no-keep-daemon` (or `TELEGRAM_MCP_KEEP_DAEMON=off`) turns it off; on by default. No settings switch in the panel. (Assistant's call.)
 - The README section that says to keep `tgmcp daemon` open in a terminal on Windows changes to say the
   tray does it.
 - In a checkout (no `tgmcp.exe` next to the tray), the tray starts nothing unless told where `tgmcp`

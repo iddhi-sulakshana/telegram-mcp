@@ -39,7 +39,7 @@ tgmcp menubar    # menu bar app (macOS) or tray app (Windows), where approvals s
 ```
 
 - **Linux:** run `tgmcp daemon` from a systemd user service, or anything else that keeps it running.
-- **Windows:** keep `tgmcp daemon` running in a terminal.
+- **Windows:** `tgmcp menubar` starts the tray app, which starts `tgmcp daemon` in the background and keeps it running.
 
 ## 4. Add it to the agent
 
