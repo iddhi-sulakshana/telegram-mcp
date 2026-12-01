@@ -21,8 +21,13 @@ const APP_NAME = 'Telegram MCP.app'
 const DOCS = ['README.md', 'LICENSE', 'CHANGELOG.md']
 const TAR_TIMEOUT_MS = 5 * 60_000
 
-// On Windows, other tars can come first on the PATH (Git's reads neither zip nor "C:\..." paths).
-const TAR = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
+// The tools that read the archive and the staged files are the system's own, not whatever comes
+// first on the PATH. (Linux has no one place for tar. On Windows, Git's tar reads neither zip nor
+// "C:\..." paths.)
+const system32 = (...parts: string[]) => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', ...parts)
+const TAR = process.platform === 'darwin' ? '/usr/bin/tar' : process.platform === 'win32' ? system32('tar.exe') : 'tar'
+const PLUTIL = '/usr/bin/plutil'
+const POWERSHELL = system32('WindowsPowerShell', 'v1.0', 'powershell.exe')
 
 function sha256(path: string): string {
   const hash = createHash('sha256')
@@ -77,7 +82,15 @@ function listArchive(archive: string): Member[] {
   return members
 }
 
-const unsafePath = (name: string) => /^([/\\]|[A-Za-z]:)/.test(name) || /[\\\x00-\x1f\x7f]/.test(name) || name.split('/').includes('..')
+/**
+ * An absolute path, a drive, a backslash, a control character, or any ".." / "." / empty segment:
+ * all of those can name one place two ways, which the link checks below compare by segment.
+ * One trailing "/" is fine, it is how a folder is listed.
+ */
+const unsafePath = (name: string) =>
+  /^([/\\]|[A-Za-z]:)/.test(name) ||
+  /[\\\x00-\x1f\x7f]/.test(name) ||
+  (name.endsWith('/') ? name.slice(0, -1) : name).split('/').some(seg => seg === '' || seg === '.' || seg === '..')
 
 /** Compares paths the way a case-insensitive disk would, so "Esc" can't hide a link that "esc" writes through. */
 const fold = (p: string) => p.normalize('NFC').toLowerCase()
@@ -153,11 +166,13 @@ export function stageArchive(archive: string, triple: string, workDir: string): 
   const target = TARGETS.find(t => t.triple === triple)
   if (!target) throw new Error(`There is no release build for ${triple}.`)
   const root = `tgmcp-${triple}`
-  checkMembers(listArchive(archive), root, target.os)
+  // One resolved path for both tar calls. (GNU tar reads a relative "host:file" as a remote archive.)
+  const file = resolve(archive)
+  checkMembers(listArchive(file), root, target.os)
 
   const into = mkdtempSync(join(workDir, 'stage-'))
   try {
-    tar(['--no-same-owner', '--no-same-permissions', '-xf', resolve(archive), '-C', into])
+    tar(['--no-same-owner', '--no-same-permissions', '-xf', file, '-C', into])
     const dir = join(into, root)
     const app = target.os === 'darwin' ? join(dir, APP_NAME) : target.os === 'windows' ? join(dir, TRAY_EXE) : null
     if (target.os === 'darwin') checkLinks(app!, dir)
@@ -189,11 +204,11 @@ export const defaultVersionReader: VersionReader = {
   tgmcp: path => run(path, ['version'], 'the downloaded tgmcp'),
   app(path) {
     if (process.platform === 'darwin') {
-      return run('plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', join(path, 'Contents', 'Info.plist')], 'the downloaded menu bar app')
+      return run(PLUTIL, ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', join(path, 'Contents', 'Info.plist')], 'the downloaded menu bar app')
     }
     if (process.platform === 'win32') {
       // The path goes in an environment variable so no quoting rule can change what the command does.
-      const out = run('powershell', ['-NoProfile', '-Command', '(Get-Item -LiteralPath $env:TGMCP_STAGED).VersionInfo.ProductVersion'], 'the downloaded tray app', { TGMCP_STAGED: path })
+      const out = run(POWERSHELL, ['-NoProfile', '-Command', '(Get-Item -LiteralPath $env:TGMCP_STAGED).VersionInfo.ProductVersion'], 'the downloaded tray app', { TGMCP_STAGED: path })
       return /^\d+\.\d+\.\d+/.exec(out)?.[0] ?? out
     }
     return null

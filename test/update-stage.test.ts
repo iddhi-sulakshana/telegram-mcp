@@ -13,8 +13,8 @@ const WIN = 'x86_64-pc-windows-msvc'
 const onWindows = process.platform === 'win32'
 const APP = 'Telegram MCP.app'
 
-// Windows has two tars on the PATH of a CI shell; only System32's reads zip files.
-const TAR = onWindows ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
+// The tar stageArchive uses: on Windows only System32's reads zip files, and on macOS Homebrew's can come first.
+const TAR = onWindows ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : process.platform === 'darwin' ? '/usr/bin/tar' : 'tar'
 
 let base: string
 let work: string
@@ -135,6 +135,9 @@ describe('stageArchive', () => {
     ['an absolute path', join(tmpdir(), 'tgmcp-stage-abs').replaceAll('\\', '/'), /unsafe path/],
     ['a Windows drive path', 'C:/tgmcp-stage-abs', /unsafe path/],
     ['a backslash', `tgmcp-${LINUX}\\tgmcp`, /unsafe path/],
+    ['a . segment', `tgmcp-${LINUX}/./tgmcp`, /unsafe path/],
+    ['an empty segment', `tgmcp-${LINUX}//tgmcp`, /unsafe path/],
+    ['two slashes ending a folder', `tgmcp-${LINUX}/bin//`, /unsafe path/],
   ])('refuses an archive with %s, and writes nothing', (_what, name, why) => {
     const archive = craft([{ name: `tgmcp-${LINUX}/tgmcp` }, { name }])
     expect(() => stageArchive(archive, LINUX, work)).toThrow(why)
@@ -171,6 +174,18 @@ describe('stageArchive', () => {
       { name: `tgmcp-${MAC}/${APP}/Contents/esc/passwd` },
     ])
     expect(() => stageArchive(archive, MAC, work)).toThrow(/through a link/)
+    nothingWritten()
+  })
+
+  // Another spelling of the same place must not get past the comparison with the link's name.
+  // (A tar that tidies the name before listing it hits the link check instead.)
+  test.each([
+    ['a . segment', `tgmcp-${MAC}/${APP}/./Contents/esc/x`],
+    ['an empty segment', `tgmcp-${MAC}/${APP}/Contents//esc/x`],
+    ['a . segment ahead of the link', `tgmcp-${MAC}/./${APP}/Contents/esc/x`],
+  ])('a member under a link by way of %s is refused before extracting anything', (_what, name) => {
+    const archive = craft([...macMembers(), { name: `tgmcp-${MAC}/${APP}/Contents/esc`, kind: 'symlink', link: '/etc' }, { name }])
+    expect(() => stageArchive(archive, MAC, work)).toThrow(/unsafe path|through a link/)
     nothingWritten()
   })
 
