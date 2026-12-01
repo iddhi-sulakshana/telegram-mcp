@@ -7,6 +7,7 @@ import { VERSION } from '../src/shared/runtime'
 import { updateCommand, updateStatusLines, type UpdateIO } from '../src/update/cli'
 import type { GitHubDeps } from '../src/update/github'
 import type { InstallDeps } from '../src/update/install'
+import { readProgress } from '../src/update/state'
 
 const NEW = '9.9.9'
 
@@ -158,6 +159,35 @@ describe('tgmcp update', () => {
     }
     expect(await updateCommand(['--check'], t)).toBe(1)
     expect(t.lines.join('\n')).toContain('libsecret not available')
+  })
+
+  test('started by the daemon, an early failure is recorded for the app to show', async () => {
+    const d = deps({
+      gh: {
+        userAgent: 'tgmcp/test',
+        fetcher: async () => {
+          throw new Error('network is unreachable')
+        },
+      },
+    })
+    const t = io({ isTTY: false, deps: d })
+    expect(await updateCommand(['--yes', '--from-daemon', '--version', NEW], t)).toBe(1)
+    const p = readProgress(d.home)
+    expect(p?.phase).toBe('failed')
+    expect(p?.message).toContain('network is unreachable')
+    expect(p?.to).toBe(NEW)
+  })
+
+  test('started by the daemon, secrets that cannot be read are recorded too', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'tgmcp-update-cli-home-'))
+    const t = io({ isTTY: false })
+    t.releaseBuild = true
+    t.home = home
+    t.makeDeps = async () => {
+      throw new Error('libsecret not available')
+    }
+    expect(await updateCommand(['--yes', '--from-daemon', '--version', NEW], t)).toBe(1)
+    expect(readProgress(home)?.message).toContain('libsecret not available')
   })
 
   test('a --version that is not x.y.z is refused before anything else', async () => {

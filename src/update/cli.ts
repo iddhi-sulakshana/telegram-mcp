@@ -1,7 +1,9 @@
+import { getPaths } from '../shared/paths'
 import { isCompiled, VERSION } from '../shared/runtime'
 import { fetchLatest } from './github'
 import { defaultInstallDeps, runUpdate, type InstallDeps } from './install'
 import { isNewer, parseVersion, pickAssets, type ReleaseInfo } from './release'
+import { writeProgress } from './state'
 
 export interface UpdateIO {
   /** Whether there is a person at a terminal to ask. */
@@ -16,6 +18,8 @@ export interface UpdateIO {
   makeDeps?: () => Promise<InstallDeps>
   /** Tests: whether this is a release build; isCompiled() by default. */
   releaseBuild?: boolean
+  /** Tests: the daemon's folder, for update.json when the install can't even be set up; getPaths() by default. */
+  home?: string
 }
 
 const CHECKOUT = 'This tgmcp runs from a checkout: update it with `git pull` (and `bun install`), not `tgmcp update`.'
@@ -58,20 +62,32 @@ export async function updateCommand(args: string[], io: UpdateIO): Promise<numbe
     io.out('There is no terminal to ask on. Run `tgmcp update --yes` to update without being asked, or `tgmcp update --check` to only look.')
     return 1
   }
+  // Started by the daemon for the app, a failure before the install takes over goes to update.json
+  // too: otherwise the app said "Updating…" and nothing more ever happens.
+  const fail = (message: string, home: string): number => {
+    io.out(message)
+    if (fromDaemon) {
+      const now = new Date().toISOString()
+      try {
+        writeProgress(home, { from: VERSION, to: wanted ?? '', phase: 'failed', message, startedAt: now, finishedAt: now, shown: false })
+      } catch {
+        // Only for showing; the message is in update.log either way.
+      }
+    }
+    return 1
+  }
   let deps: InstallDeps
   try {
     deps = io.deps ?? (await (io.makeDeps ?? defaultInstallDeps)())
   } catch (e) {
-    io.out(`Couldn't get ready to update: ${e instanceof Error ? e.message : String(e)}`)
-    return 1
+    return fail(`Couldn't get ready to update: ${e instanceof Error ? e.message : String(e)}`, io.home ?? getPaths().home)
   }
 
   let latest: ReleaseInfo | null
   try {
     latest = await fetchLatest(deps.github)
   } catch (e) {
-    io.out(`Couldn't ask GitHub for the latest release: ${e instanceof Error ? e.message : String(e)}`)
-    return 1
+    return fail(`Couldn't ask GitHub for the latest release: ${e instanceof Error ? e.message : String(e)}`, deps.home)
   }
   const offered = latest && isNewer(latest.version, VERSION) && deps.triple && pickAssets(latest, deps.triple) ? latest : null
   if (!offered) {
