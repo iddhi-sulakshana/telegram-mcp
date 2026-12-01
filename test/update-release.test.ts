@@ -65,6 +65,10 @@ describe('parseRelease', () => {
     expect(parseRelease(fixture({ tag_name: 'nightly' }))).toBeNull()
   })
 
+  test('only v-prefixed tags count', () => {
+    expect(parseRelease(fixture({ tag_name: '1.4.0' }))).toBeNull()
+  })
+
   test('anything that is not a release object is null', () => {
     expect(parseRelease(null)).toBeNull()
     expect(parseRelease('v1.4.0')).toBeNull()

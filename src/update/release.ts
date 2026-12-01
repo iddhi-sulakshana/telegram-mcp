@@ -58,7 +58,8 @@ export function parseRelease(json: unknown): ReleaseInfo | null {
   const { tag_name: tag, html_url: notesUrl, published_at: publishedAt, draft, prerelease, assets } = json
   if (draft === true || prerelease === true) return null
   if (typeof tag !== 'string' || typeof notesUrl !== 'string' || typeof publishedAt !== 'string') return null
-  const v = parseVersion(tag)
+  // parseVersion also takes "1.4.0", but only `v`-prefixed tags are releases of ours.
+  const v = tag.startsWith('v') ? parseVersion(tag) : null
   if (!v) return null
   return {
     version: v.join('.'),
