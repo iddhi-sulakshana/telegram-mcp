@@ -36,6 +36,8 @@ export interface UpdateCheckerOptions {
 
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
+/** The shortest wait between two checks, so a bad jitter can't turn the loop into a busy one. */
+const MIN_WAIT_MS = 1000
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -65,7 +67,7 @@ export class UpdateChecker {
   start(): void {
     if (this.#running || !this.#o.releaseBuild) return
     this.#running = true
-    this.#schedule(this.#o.firstDelayMs ?? 3 * MINUTE_MS)
+    this.#schedule(this.#firstWait())
   }
 
   /** Cancels the checks still to come. One already running finishes, and schedules nothing more. */
@@ -122,19 +124,46 @@ export class UpdateChecker {
     return isNewer(rel.version, this.#o.version) && this.#triple !== null && pickAssets(rel, this.#triple) !== null
   }
 
+  /** The first delay, or what is left of an interval since the last check (kept in update-check.json), if that is longer: a restart doesn't check again at once. */
+  #firstWait(): number {
+    const first = this.#o.firstDelayMs ?? 3 * MINUTE_MS
+    const last = Date.parse(this.#state.checkedAt ?? '')
+    if (Number.isNaN(last)) return first
+    const interval = this.#interval()
+    // A check time in the future (the clock was set back) must not hold the checks back for longer than an interval.
+    return Math.max(first, Math.min(interval, last + interval - Date.now()))
+  }
+
+  #interval(): number {
+    return this.#o.intervalMs ?? 12 * HOUR_MS
+  }
+
+  /** The interval, give or take up to the jitter, and never under a second (unless the interval itself is: tests only). */
+  #nextWait(): number {
+    const interval = this.#interval()
+    const jitter = this.#o.jitterMs ?? 30 * MINUTE_MS
+    return Math.max(interval >= MIN_WAIT_MS ? MIN_WAIT_MS : 1, interval + Math.round((Math.random() * 2 - 1) * jitter))
+  }
+
   #schedule(ms: number): void {
     // A timer already waiting means stop() and start() ran while a check was out: that loop carries on.
     if (!this.#running || this.#timer) return
-    this.#timer = setTimeout(() => void this.#tick(), ms)
+    // tick() handles what it can; this is for a throw out of log(), which has nowhere to go.
+    this.#timer = setTimeout(() => void this.#tick().catch(() => {}), ms)
     // The checks must never be the reason the daemon stays up.
     this.#timer.unref()
   }
 
+  /** One round of the loop. Whatever goes wrong in it, the next round is still scheduled: a stopped loop would mean updates are never offered. */
   async #tick(): Promise<void> {
     this.#timer = null
-    if (this.#o.enabled()) await this.#check()
-    const jitter = this.#o.jitterMs ?? 30 * MINUTE_MS
-    this.#schedule((this.#o.intervalMs ?? 12 * HOUR_MS) + Math.round((Math.random() * 2 - 1) * jitter))
+    try {
+      if (this.#o.enabled()) await this.#check()
+    } catch (e) {
+      this.#o.log(`update check could not run: ${message(e)}`)
+    } finally {
+      this.#schedule(this.#nextWait())
+    }
   }
 
   /** One look at GitHub; a check already running is the same one. Never throws. */

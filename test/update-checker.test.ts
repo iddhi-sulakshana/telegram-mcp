@@ -10,6 +10,9 @@ import { acquireLock, readCheckState, readProgress, writeCheckState, writeProgre
 
 const API = `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`
 
+const realSetTimeout = globalThis.setTimeout
+const realRandom = Math.random
+
 let home: string
 const started: UpdateChecker[] = []
 beforeEach(() => {
@@ -18,8 +21,24 @@ beforeEach(() => {
 })
 afterEach(() => {
   for (const c of started.splice(0)) c.stop()
+  globalThis.setTimeout = realSetTimeout
+  Math.random = realRandom
   rmSync(home, { recursive: true, force: true })
 })
+
+/**
+ * Records the delay of every timer the checker sets from now on, so a test can read the waits it chose
+ * without waiting them out. The request timeout inside fetchLatest is left out: it is not the checker's.
+ */
+function watchTimers(): number[] {
+  const delays: number[] = []
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms !== REQUEST_TIMEOUT_MS) delays.push(ms ?? 0)
+    return realSetTimeout(fn, ms)
+  }) as unknown as typeof setTimeout
+  return delays
+}
+const REQUEST_TIMEOUT_MS = 60_000
 
 /** What GitHub's `releases/latest` answers for `version`, with this machine's archive and checksum unless `assets` says otherwise. */
 function releaseJson(version: string, assets: Assets = 'both') {
@@ -43,6 +62,8 @@ type Assets = 'both' | 'archive-only' | 'none'
 
 interface FakeGitHub {
   requests: string[]
+  /** When each request came (Date.now()). */
+  times: number[]
   /** What the next request is answered with. */
   answer: () => Promise<Response>
   deps: GitHubDeps
@@ -54,16 +75,19 @@ interface FakeGitHub {
 /** A stand-in for GitHub: what requests are answered with, and which came. */
 const gh: FakeGitHub = {
   requests: [],
+  times: [],
   answer: () => Promise.resolve(new Response('', { status: 404 })),
   deps: {
     userAgent: 'tgmcp/test',
     fetcher: async url => {
       gh.requests.push(url)
+      gh.times.push(Date.now())
       return gh.answer()
     },
   },
   reset() {
     gh.requests = []
+    gh.times = []
     gh.answer = () => Promise.resolve(new Response('', { status: 404 }))
   },
   release(version, assets) {
@@ -89,7 +113,9 @@ function make(over: Partial<UpdateCheckerOptions> = {}) {
   return { checker, logs }
 }
 
-const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+const EARLY_MS = 5
+
+const sleep = (ms: number) => new Promise(r => realSetTimeout(r, ms))
 
 async function until(cond: () => boolean, what: string, ms = 3000): Promise<void> {
   const end = Date.now() + ms
@@ -100,9 +126,12 @@ async function until(cond: () => boolean, what: string, ms = 3000): Promise<void
 }
 
 describe('the background check', () => {
+  // Timing checks are lower bounds only: a timer never fires early, and a busy machine only makes
+  // these later. EARLY_MS covers the millisecond rounding between Date.now() and the timers.
   test('checks after the first delay and again on the interval', async () => {
     gh.release('1.4.0')
-    const { checker } = make({ firstDelayMs: 40 })
+    const { checker } = make({ firstDelayMs: 40, intervalMs: 100 })
+    const startedAt = Date.now()
     checker.start()
     expect(gh.requests).toEqual([])
     expect(checker.view().latest).toBeNull()
@@ -114,6 +143,18 @@ describe('the background check', () => {
     expect(readCheckState(home).latest?.version).toBe('1.4.0')
 
     await until(() => gh.requests.length >= 3, 'two more checks')
+    expect(gh.times[0]! - startedAt).toBeGreaterThanOrEqual(40 - EARLY_MS)
+    expect(gh.times[1]! - gh.times[0]!).toBeGreaterThanOrEqual(100 - EARLY_MS)
+    expect(gh.times[2]! - gh.times[1]!).toBeGreaterThanOrEqual(100 - EARLY_MS)
+  })
+
+  test('the first check waits for the first delay, not the interval', async () => {
+    const { checker } = make({ firstDelayMs: 40, intervalMs: 60_000 })
+    const startedAt = Date.now()
+    checker.start()
+    // An interval-long wait would not come within this.
+    await until(() => gh.requests.length >= 1, 'the first check', 1500)
+    expect(gh.times[0]! - startedAt).toBeGreaterThanOrEqual(40 - EARLY_MS)
   })
 
   test('does nothing in a source build or with updates.check false', async () => {
@@ -165,6 +206,98 @@ describe('the background check', () => {
     expect(logs.length).toBeGreaterThanOrEqual(2)
     expect(logs.every(l => l.includes('update check failed'))).toBe(true)
     expect(checker.view().checkedAt).toBeNull()
+  })
+})
+
+describe('after a restart', () => {
+  const rememberCheckAt = (ms: number | string) =>
+    writeCheckState(home, { checkedAt: typeof ms === 'number' ? new Date(ms).toISOString() : ms, latest: null, announced: null })
+
+  test('waits out what is left of the interval since the last check', async () => {
+    const last = Date.now() - 100
+    rememberCheckAt(last)
+    const { checker } = make({ firstDelayMs: 10, intervalMs: 300 })
+    checker.start()
+    await until(() => gh.requests.length >= 1, 'the first check')
+    expect(gh.times[0]!).toBeGreaterThanOrEqual(last + 300 - EARLY_MS)
+  })
+
+  test.each([
+    ['an old check', () => Date.now() - 3_600_000],
+    ['a check time nobody can read', () => 'sometime last week'],
+  ])('waits just the first delay after %s', async (_name, when) => {
+    rememberCheckAt(when())
+    const { checker } = make({ firstDelayMs: 40, intervalMs: 300 })
+    const startedAt = Date.now()
+    checker.start()
+    await until(() => gh.requests.length >= 1, 'the first check', 1500)
+    expect(gh.times[0]! - startedAt).toBeGreaterThanOrEqual(40 - EARLY_MS)
+  })
+
+  test('a check time in the future (the clock was set back) holds the next one back by an interval at most', async () => {
+    rememberCheckAt(Date.now() + 3_600_000)
+    const { checker } = make({ firstDelayMs: 10, intervalMs: 100 })
+    checker.start()
+    await until(() => gh.requests.length >= 1, 'the first check', 1500)
+  })
+})
+
+describe('the wait between checks', () => {
+  test.each([
+    ['the interval less the jitter, at the least', 0, 40],
+    ['the interval, in the middle of the jitter', 0.5, 100],
+    ['the interval plus the jitter, at the most', 1, 160],
+  ])('is %s', async (_name, roll, wait) => {
+    Math.random = () => roll
+    const delays = watchTimers()
+    make({ firstDelayMs: 5, intervalMs: 100, jitterMs: 60 }).checker.start()
+    await until(() => delays.length >= 3, 'two waits after the first')
+    // The first wait is the first delay, with no jitter.
+    expect(delays.slice(0, 3)).toEqual([5, wait, wait])
+  })
+
+  test.each([
+    ['a second at the least, when the interval is longer than that', 2000, 5000, 1000],
+    ['a millisecond at the least, for the short intervals only tests use', 50, 200, 1],
+  ])('is %s', async (_name, intervalMs, jitterMs, least) => {
+    Math.random = () => 0 // the jitter that takes the most off: the wait would be below zero
+    const delays = watchTimers()
+    make({ firstDelayMs: 5, intervalMs, jitterMs }).checker.start()
+    await until(() => delays.length >= 2, 'a wait after the first')
+    expect(delays.slice(0, 2)).toEqual([5, least])
+  })
+})
+
+describe('the loop never stops on its own', () => {
+  test('a throw from enabled() is logged once, and the next check still runs', async () => {
+    gh.release('1.4.0')
+    let asked = 0
+    const { checker, logs } = make({
+      enabled: () => {
+        if (asked++ === 0) throw new Error('config exploded')
+        return true
+      },
+    })
+    checker.start()
+    await until(() => gh.requests.length >= 1, 'a check after the throw')
+    expect(asked).toBeGreaterThanOrEqual(2)
+    expect(logs).toHaveLength(1)
+    expect(logs[0]).toContain('config exploded')
+  })
+
+  test('not even when the log line for it throws', async () => {
+    let asked = 0
+    const { checker } = make({
+      enabled: () => {
+        if (asked++ === 0) throw new Error('config exploded')
+        return true
+      },
+      log: () => {
+        throw new Error('the log is closed')
+      },
+    })
+    checker.start()
+    await until(() => gh.requests.length >= 1, 'a check after the throw')
   })
 })
 
