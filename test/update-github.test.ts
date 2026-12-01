@@ -80,10 +80,16 @@ describe('where a fetch may go', () => {
   })
 
   test('a look-alike host does not pass for a GitHub one', async () => {
-    const { deps } = fake({})
-    for (const url of ['https://github.com.evil.example/x', 'https://evilgithub.com/x', 'https://github.com:8443/x']) {
-      await expect(getAllowed(url, deps, 1024)).rejects.toThrow()
+    const { deps, calls } = fake({})
+    const lookAlikes: [url: string, host: string][] = [
+      ['https://github.com.evil.example/x', 'github.com.evil.example'],
+      ['https://evilgithub.com/x', 'evilgithub.com'],
+      ['https://github.com:8443/x', 'github.com:8443'],
+    ]
+    for (const [url, host] of lookAlikes) {
+      await expect(getAllowed(url, deps, 1024)).rejects.toThrow(`refusing ${host}: not a GitHub host`)
     }
+    expect(calls).toEqual([])
   })
 
   test('follows a redirect to release-assets.githubusercontent.com', async () => {
@@ -213,6 +219,74 @@ describe('the latest release', () => {
     const d = defaultGitHubDeps()
     expect(d.userAgent).toBe(`tgmcp/${VERSION}`)
     expect(typeof d.fetcher).toBe('function')
+    expect(d.idleTimeoutMs).toBe(60_000)
+  })
+})
+
+describe('idle timeout', () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  const quiet = (fetcher: GitHubDeps['fetcher'], idleTimeoutMs = 50): GitHubDeps => ({ userAgent: 'tgmcp/test', idleTimeoutMs, fetcher })
+  /** A 200 whose body never sends anything, or sends `first` and then nothing. */
+  const stalled = (first?: Uint8Array) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          if (first) c.enqueue(first)
+        },
+      }),
+    )
+
+  test('gives up when the response headers never arrive', async () => {
+    let signal: AbortSignal | null | undefined
+    const deps = quiet((_url, init) => {
+      signal = init.signal
+      return new Promise<Response>(() => {})
+    })
+    await expect(getAllowed(API, deps, 1024)).rejects.toThrow(/api\.github\.com timed out/)
+    expect(signal?.aborted).toBe(true)
+  })
+
+  test('gives up on a hop after a redirect, naming that hop', async () => {
+    const cdn = 'https://release-assets.githubusercontent.com/abc'
+    const deps = quiet(url => (url === API ? Promise.resolve(redirect(cdn)) : new Promise<Response>(() => {})))
+    await expect(getAllowed(API, deps, 1024)).rejects.toThrow(/release-assets\.githubusercontent\.com timed out/)
+  })
+
+  test('gives up when the body stops sending', async () => {
+    const deps = quiet(async () => stalled())
+    await expect(getAllowed(API, deps, 1024)).rejects.toThrow(/api\.github\.com timed out/)
+  })
+
+  test('gives up when the body stops after a first chunk', async () => {
+    const deps = quiet(async () => stalled(new Uint8Array(10)))
+    await expect(getAllowed(API, deps, 1024)).rejects.toThrow(/timed out/)
+  })
+
+  test('the clock restarts with every chunk, so a slow but steady body finishes', async () => {
+    // Five chunks 60 ms apart take longer than the 200 ms timeout in all, but none is overdue.
+    let sent = 0
+    const body = new ReadableStream<Uint8Array>(
+      {
+        async pull(c) {
+          await sleep(60)
+          c.enqueue(new Uint8Array(10))
+          if (++sent === 5) c.close()
+        },
+      },
+      { highWaterMark: 0 },
+    )
+    const deps = quiet(async () => new Response(body), 200)
+    expect((await getAllowed(API, deps, 1024)).byteLength).toBe(50)
+  })
+
+  test('fetchLatest gives up too', async () => {
+    await expect(fetchLatest(quiet(async () => stalled()))).rejects.toThrow(/timed out/)
+  })
+
+  test('downloadTo gives up on a stalled body and removes the partial file', async () => {
+    const dest = join(tmp(), 'partial')
+    await expect(downloadTo(API, dest, 1024, quiet(async () => stalled(new Uint8Array(10))))).rejects.toThrow(/timed out/)
+    expect(existsSync(dest)).toBe(false)
   })
 })
 

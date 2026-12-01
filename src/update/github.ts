@@ -5,14 +5,19 @@ import { UPDATE_REPO, parseRelease, type ReleaseInfo } from './release'
 /** `fetch`, as a parameter, so tests never touch the network. */
 export type Fetcher = (url: string, init: RequestInit) => Promise<Response>
 
+/** How long a request may go quiet before it is given up on. */
+const IDLE_TIMEOUT_MS = 60_000
+
 export interface GitHubDeps {
   fetcher: Fetcher
   /** The only thing about this machine that leaves it. */
   userAgent: string
+  /** Gives up on a hop whose headers don't arrive, or a body that sends nothing, for this long. Default 60 s. */
+  idleTimeoutMs?: number
 }
 
 export function defaultGitHubDeps(): GitHubDeps {
-  return { fetcher: (url, init) => fetch(url, init), userAgent: `tgmcp/${VERSION}` }
+  return { fetcher: (url, init) => fetch(url, init), userAgent: `tgmcp/${VERSION}`, idleTimeoutMs: IDLE_TIMEOUT_MS }
 }
 
 /** The only hosts a request, or a redirect, may go to. A release asset is served from the last two. */
@@ -51,13 +56,48 @@ function checkUrl(raw: string, base?: URL): URL {
 
 const tooBig = (maxBytes: number) => new Error(`the response is larger than ${maxBytes} bytes`)
 
-/** The final 2xx response for `url`, after checking every hop. Redirects are followed by hand so none can leave the allow-list. */
-async function fetchAllowed(url: string, deps: GitHubDeps, maxBytes: number, accept?: string): Promise<Response> {
+/** One request: its final response, plus what is needed to give up on it. */
+interface Transfer {
+  res: Response
+  host: string
+  idleMs: number
+  abort: () => void
+}
+
+/**
+ * `work`, or a throw naming `host` if it takes longer than `idleMs`. Aborts the request too, but
+ * the throw doesn't wait for that: a fetcher that ignores its signal must not hold the caller.
+ */
+async function within<T>(work: Promise<T>, idleMs: number, host: string, abort: () => void): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      abort()
+      reject(new Error(`${host} timed out: nothing received for ${idleMs} ms`))
+    }, idleMs)
+  })
+  try {
+    return await Promise.race([work, expired])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** The final 2xx response for `url`, after checking every hop. Redirects are followed by hand so none can leave the allow-list. Each hop gets the idle timeout for its headers. */
+async function fetchAllowed(url: string, deps: GitHubDeps, maxBytes: number, accept?: string): Promise<Transfer> {
   const headers: Record<string, string> = { 'user-agent': deps.userAgent }
   if (accept) headers.accept = accept
+  const idleMs = deps.idleTimeoutMs ?? IDLE_TIMEOUT_MS
+  const controller = new AbortController()
+  const abort = () => controller.abort()
   let current = checkUrl(url)
   for (let hops = 0; ; hops++) {
-    const res = await deps.fetcher(current.href, { redirect: 'manual', headers })
+    const res = await within(
+      deps.fetcher(current.href, { redirect: 'manual', headers, signal: controller.signal }),
+      idleMs,
+      current.host,
+      abort,
+    )
     if ([301, 302, 303, 307, 308].includes(res.status)) {
       await res.body?.cancel()
       if (hops === MAX_REDIRECTS) throw new Error(`too many redirects (more than ${MAX_REDIRECTS})`)
@@ -76,36 +116,38 @@ async function fetchAllowed(url: string, deps: GitHubDeps, maxBytes: number, acc
       await res.body?.cancel()
       throw tooBig(maxBytes)
     }
-    return res
+    return { res, host: current.host, idleMs, abort }
   }
 }
 
-/** The body in chunks, throwing as soon as more than `maxBytes` have arrived. */
-async function* chunks(res: Response, maxBytes: number): AsyncGenerator<Uint8Array> {
-  const reader = res.body?.getReader()
+/** The body in chunks, throwing as soon as more than `maxBytes` have arrived or no chunk comes for the idle timeout. */
+async function* chunks(t: Transfer, maxBytes: number): AsyncGenerator<Uint8Array> {
+  const reader = t.res.body?.getReader()
   if (!reader) return
   let total = 0
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await within(reader.read(), t.idleMs, t.host, t.abort)
       if (done) return
       total += value.byteLength
       if (total > maxBytes) throw tooBig(maxBytes)
       yield value
     }
   } finally {
-    await reader.cancel().catch(() => {})
+    // Not awaited: on a timeout the stream may never answer, and the abort has already cut it.
+    reader.cancel().catch(() => {})
   }
 }
 
 /**
- * GET `url` and return its body, only from GitHub's hosts over https. Throws on a non-2xx answer
- * and on a body larger than `maxBytes`. `accept` is sent only when given.
+ * GET `url` and return its body, only from GitHub's hosts over https. Throws on a non-2xx answer,
+ * on a body larger than `maxBytes`, and when the host goes quiet for the idle timeout. `accept` is
+ * sent only when given.
  */
 export async function getAllowed(url: string, deps: GitHubDeps, maxBytes: number, accept?: string): Promise<Uint8Array> {
-  const res = await fetchAllowed(url, deps, maxBytes, accept)
+  const transfer = await fetchAllowed(url, deps, maxBytes, accept)
   const parts: Uint8Array[] = []
-  for await (const part of chunks(res, maxBytes)) parts.push(part)
+  for await (const part of chunks(transfer, maxBytes)) parts.push(part)
   return Buffer.concat(parts)
 }
 
@@ -128,11 +170,11 @@ export async function fetchLatest(deps: GitHubDeps): Promise<ReleaseInfo | null>
 
 /** Like getAllowed, but streams to `dest` instead of holding the body in memory. A failed download leaves no file. */
 export async function downloadTo(url: string, dest: string, maxBytes: number, deps: GitHubDeps): Promise<void> {
-  const res = await fetchAllowed(url, deps, maxBytes)
+  const transfer = await fetchAllowed(url, deps, maxBytes)
   const file = await open(dest, 'w', 0o600)
   let complete = false
   try {
-    for await (const part of chunks(res, maxBytes)) await file.appendFile(part)
+    for await (const part of chunks(transfer, maxBytes)) await file.appendFile(part)
     complete = true
   } finally {
     await file.close()
