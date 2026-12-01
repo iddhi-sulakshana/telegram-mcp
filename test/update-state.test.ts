@@ -200,41 +200,52 @@ describe('update.lock', () => {
     const readerDir = mkdtempSync(join(tmpdir(), 'tgmcp-update-reader-'))
     try {
       const script = join(readerDir, 'reader.mjs')
+      // shared[0] asks the reader to stop; the reader adds every good read to shared[1].
       writeFileSync(
         script,
         `import { readFileSync } from 'node:fs'
 import { parentPort, workerData } from 'node:worker_threads'
-const stop = new Int32Array(workerData.stop)
-let reads = 0
+const shared = new Int32Array(workerData.shared)
 let empty = 0
 parentPort.postMessage('ready')
-while (Atomics.load(stop, 0) === 0) {
+while (Atomics.load(shared, 0) === 0) {
   let text
   try { text = readFileSync(workerData.path, 'utf8') } catch { continue }
-  reads++
+  Atomics.add(shared, 1, 1)
   if (!/^\\d+\\n$/.test(text)) empty++
 }
-parentPort.postMessage({ reads, empty })
+parentPort.postMessage({ empty })
 `,
       )
-      const stop = new Int32Array(new SharedArrayBuffer(4))
-      const reader = new Worker(script, { workerData: { path: lockPath(), stop: stop.buffer } })
+      const shared = new Int32Array(new SharedArrayBuffer(8))
+      const reader = new Worker(script, { workerData: { path: lockPath(), shared: shared.buffer } })
       const next = () => new Promise<unknown>(resolve => reader.once('message', resolve))
       await next() // the reader is polling
-      for (let i = 0; i < 3000; i++) {
+
+      // Cycle for a stretch of time, not a fixed count: file I/O is many times slower on Windows. Keep
+      // going past that until there were enough cycles and the reader has seen the lock (capped, so
+      // a reader that never does fails the test instead of hanging it).
+      const start = Date.now()
+      let cycles = 0
+      let refused = 0
+      while (Date.now() - start < 10_000 && (Date.now() - start < 1500 || cycles < 100 || Atomics.load(shared, 1) === 0)) {
         const release = acquireLock(home, 4242, () => false)
-        expect(release).toBeFunction()
-        release!()
+        if (release) release()
+        else refused++
+        cycles++
       }
+
       const done = next()
-      Atomics.store(stop, 0, 1)
-      const result = (await done) as { reads: number; empty: number }
+      Atomics.store(shared, 0, 1)
+      const result = (await done) as { empty: number }
       await reader.terminate()
+      expect(refused).toBe(0)
+      expect(Atomics.load(shared, 1)).toBeGreaterThan(0)
       expect(result.empty).toBe(0)
     } finally {
       rmSync(readerDir, { recursive: true, force: true })
     }
-  })
+  }, 15_000)
 
   test('a takeover in progress elsewhere is not interrupted', () => {
     writeFileSync(lockPath(), '999999\n')
