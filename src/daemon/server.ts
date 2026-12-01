@@ -5,12 +5,13 @@ import type { ServerWebSocket } from 'bun'
 import type { ConfigStore } from '../shared/config'
 import { SEND_MODES } from '../shared/contacts'
 import { deskName, deskSessionId } from '../shared/desks'
-import { UI_FEATURES_HEADER, type ClientMessage, type SendMode, type ServerMessage } from '../shared/protocol'
+import { UI_APP_HEADER, UI_FEATURES_HEADER, type ClientMessage, type SendMode, type ServerMessage } from '../shared/protocol'
 import { oneLine } from '../shared/text'
 import { cleanWatches } from './desk-store'
 import type { Service } from './service'
 import type { SessionHub } from './sessions'
 import type { TelegramPort } from './telegram'
+import type { DaemonUpdates } from './updates'
 
 interface WsData {
   kind: 'bridge' | 'events'
@@ -33,6 +34,10 @@ export interface ServerOptions {
   avatars: AvatarCache
   log: (msg: string) => void
   startedAt: number
+  /** The update check's result, the app's version, and installs the app asks for. */
+  updates: DaemonUpdates
+  /** POST /admin/update/stop: the updater has swapped the files and wants this daemon to exit (75) so its supervisor starts the new one. */
+  onStopForUpdate: () => void
 }
 
 /** The newer approval kinds the calling menu bar or tray app can show (UI_FEATURES_HEADER). */
@@ -132,6 +137,9 @@ export function startServer(o: ServerOptions) {
         return new Response(otherToken ? 'forbidden: this token is not for this route\n' : 'unauthorized\n', { status: otherToken ? 403 : 401 })
       }
 
+      // The apps say who they are on every request: the daemon shows a version that differs from its own.
+      if (ui) o.updates.noteApp(req.headers.get(UI_APP_HEADER))
+
       if (url.pathname === '/bridge') {
         return server.upgrade(req, { data: { kind: 'bridge', sessionId: null } })
           ? undefined
@@ -140,7 +148,31 @@ export function startServer(o: ServerOptions) {
       if (url.pathname === '/ui/state' && req.method === 'GET') {
         const features = uiFeatures(req)
         o.service.touchUi(features)
-        return Response.json(o.service.uiState({ create: features.includes('create') }))
+        return Response.json({ ...o.service.uiState({ create: features.includes('create') }), update: o.updates.view(), app: o.updates.app() })
+      }
+      if (url.pathname === '/ui/update/check' && req.method === 'POST') {
+        return o.updates.check().then(view => Response.json(view))
+      }
+      if (url.pathname === '/ui/update/install' && req.method === 'POST') {
+        return req
+          .json()
+          .catch(() => null)
+          .then(body => {
+            const r = o.updates.install((body as { version?: unknown } | null)?.version)
+            return r.ok ? Response.json(r, { status: 202 }) : Response.json(r, { status: r.status })
+          })
+      }
+      if (url.pathname === '/ui/update/seen' && req.method === 'POST') {
+        return req
+          .json()
+          .catch(() => null)
+          .then(body => (o.updates.seen(body) ? Response.json({ ok: true }) : Response.json({ ok: false, error: 'give a version or progress: true' }, { status: 400 })))
+      }
+      if (url.pathname === '/admin/update/stop' && req.method === 'POST') {
+        o.log('the updater asked this daemon to stop, so the new version starts')
+        // Answer first: the updater waits for this reply before it waits for the new daemon.
+        setTimeout(() => o.onStopForUpdate(), 100)
+        return Response.json({ ok: true }, { status: 202 })
       }
       const avatarFor = /^\/ui\/avatars\/(-?\d{1,20})$/.exec(url.pathname)
       if (avatarFor && req.method === 'GET') {
@@ -268,6 +300,8 @@ export function startServer(o: ServerOptions) {
           sessions: o.hub.summary(),
           moderation: o.service.moderationState(),
           files: { protectedDirWarnings: o.service.protectedDirWarnings() },
+          update: o.updates.view(),
+          app: o.updates.app(),
         })
       }
       if (url.pathname === '/admin/reconnect' && req.method === 'POST') {
