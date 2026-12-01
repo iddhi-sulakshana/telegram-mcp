@@ -35,6 +35,8 @@ const HELP = `tgmcp ${VERSION}: always-on Telegram daemon + per-session MCP brid
   tgmcp daemon        run the daemon in the foreground
   tgmcp mcp [--channel] [--desk <name>]  stdio MCP server (Claude Code starts this, one per session);
                          --desk makes this session hold that desk (config.json "desks")
+  tgmcp update        install the latest release (asks first): tgmcp and the menu bar or tray app together
+  tgmcp update --check   only say whether a newer release is out
   tgmcp version       print the version
 
 Files live in ${getPaths().home} (override with TELEGRAM_MCP_HOME). Port ${getPort()} (TELEGRAM_MCP_PORT).
@@ -244,6 +246,9 @@ async function status() {
     secrets?: { kind: string; where: string }
     menubar: boolean
     sessions: { id: string; label: string; connected: boolean; channel: boolean; monitors: number; watches: number; pending: number }[]
+    /** From a daemon with the updater (1.3.0 on). */
+    update?: { current: string; latest: { version: string } | null }
+    app?: { kind: string; version: string } | null
   }
   const paths = getPaths()
   try {
@@ -283,6 +288,8 @@ async function status() {
   }
   const ui = process.platform === 'win32' ? 'tray app' : 'menu bar app'
   console.log(`${ui}: ${body.menubar ? 'connected (approvals go there)' : 'not running (approvals use the Claude Code dialog)'}`)
+  const { updateStatusLines } = await import('./update/cli')
+  for (const line of updateStatusLines(body.update, body.app ?? null, process.platform)) console.log(line)
   console.log(`sessions: ${body.sessions.length}`)
   for (const s of body.sessions) {
     console.log(
@@ -520,6 +527,30 @@ switch (cmd) {
   case 'mcp-add':
     mcpAdd()
     break
+  case 'update': {
+    const { updateCommand } = await import('./update/cli')
+    process.exitCode = await updateCommand(rest, {
+      isTTY: process.stdin.isTTY === true && process.stdout.isTTY === true,
+      ask: async q => {
+        process.stdout.write(q)
+        for await (const line of console) return line
+        return ''
+      },
+      out: l => console.log(l),
+      pendingDrafts: async () => {
+        try {
+          const res = await daemonFetch('bridge', '/status')
+          if (!res.ok) return null
+          const n = ((await res.json()) as { approvalsWaiting?: unknown }).approvalsWaiting
+          return typeof n === 'number' ? n : null
+        } catch {
+          return null
+        }
+      },
+    })
+    // A detached update must not keep the process alive on a stray handle.
+    process.exit()
+  }
   case 'version':
   case '--version':
   case '-v':

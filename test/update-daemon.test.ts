@@ -76,9 +76,11 @@ describe('the daemon and updates', () => {
 
   test('/status carries the update view and the app version, for tgmcp status and the updater', async () => {
     const res = await fetch(`http://127.0.0.1:${d.port}/status`, { headers: { authorization: `Bearer ${d.token}` } })
-    const body = (await res.json()) as { update: { current: string }; app: { version: string } | null }
+    const body = (await res.json()) as { update: { current: string }; app: { version: string } | null; approvalsWaiting: number }
     expect(body.update.current).toBe(VERSION)
     expect(body.app?.version).toBe('1.2.9')
+    // `tgmcp update` says how many drafts a restart would drop.
+    expect(body.approvalsWaiting).toBe(0)
   })
 
   test('install refuses a version that is not the latest known newer release', async () => {

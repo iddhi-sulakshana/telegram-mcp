@@ -302,6 +302,7 @@ export function startServer(o: ServerOptions) {
           files: { protectedDirWarnings: o.service.protectedDirWarnings() },
           update: o.updates.view(),
           app: o.updates.app(),
+          approvalsWaiting: o.service.waitingApprovals(),
         })
       }
       if (url.pathname === '/admin/reconnect' && req.method === 'POST') {
