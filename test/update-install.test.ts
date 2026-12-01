@@ -8,7 +8,7 @@ import { TARGETS, TRAY_EXE, archiveName } from '../src/shared/release-targets'
 import { VERSION } from '../src/shared/runtime'
 import type { GitHubDeps } from '../src/update/github'
 import { daemonLink, runUpdate, type DaemonLink, type InstallDeps } from '../src/update/install'
-import { findInstalledApp, type InstalledApp } from '../src/update/platform'
+import { findInstalledApp, jobRunning, splitCommandLine, type InstalledApp } from '../src/update/platform'
 import { UPDATE_REPO } from '../src/update/release'
 import type { VersionReader } from '../src/update/stage'
 import { acquireLock, lockHeld, readProgress, writeProgress, type UpdatePhase, type UpdateProgress } from '../src/update/state'
@@ -120,9 +120,9 @@ function fakeGitHub(o: { tag?: string; digest?: string; onArchive?: () => void }
 }
 
 /**
- * A daemon serving what the real one will: /status with `token` ({ update: { current }, app }), and
- * /admin/update/stop with `ui-token`. With `comesBack`, a stop brings it back on the new version
- * `afterMs` later, as launchd or the tray would.
+ * A daemon serving what the real one will: the open /health, /status with `token`
+ * ({ update: { current }, app }), and /admin/update/stop with `ui-token`. With `comesBack`, a stop
+ * brings it back on the new version `afterMs` later, as launchd or the tray would.
  */
 function stubDaemon(o: { comesBack: boolean; afterMs: number; app: InstalledApp | null }) {
   const state = {
@@ -136,6 +136,7 @@ function stubDaemon(o: { comesBack: boolean; afterMs: number; app: InstalledApp 
     fetch(req) {
       const url = new URL(req.url)
       const auth = req.headers.get('authorization')
+      if (url.pathname === '/health') return Response.json({ ok: true, service: 'telegram-mcp' })
       if (url.pathname === '/status' && req.method === 'GET') {
         if (auth !== `Bearer ${BRIDGE_TOKEN}`) return new Response('unauthorized\n', { status: 401 })
         return Response.json({ pid: 1, update: { current: state.version }, app: state.app })
@@ -150,7 +151,7 @@ function stubDaemon(o: { comesBack: boolean; afterMs: number; app: InstalledApp 
     },
   })
   servers.push(server)
-  return { state, link: daemonLink(server.port!, BRIDGE_TOKEN, UI_TOKEN) }
+  return { state, port: server.port!, link: daemonLink(server.port!, BRIDGE_TOKEN, UI_TOKEN) }
 }
 
 const versions: VersionReader = { tgmcp: read, app: appText }
@@ -227,6 +228,9 @@ describe('runUpdate', () => {
     let workDuringDownload: string[] = []
     // Each takes a few polls to come back, the app well after the daemon: the update has to wait for both.
     const s = setup({ afterMs: { daemon: 200, app: 500 }, github: { onArchive: () => (workDuringDownload = workFolders()) } })
+    // What a crashed update would leave behind.
+    mkdirSync(join(bin, '.tgmcp-update-crashed'))
+    writeFileSync(join(bin, '.tgmcp-update-crashed', ARCHIVE), 'half')
     const r = await run(s)
 
     expect(r).toMatchObject({ ok: true, message: `Updated to tgmcp ${NEW}.` })
@@ -234,8 +238,9 @@ describe('runUpdate', () => {
     expect(appText(appPath())).toBe(NEW)
     expect(read(backup(exe()))).toBe('old tgmcp')
     expect(appText(backup(appPath()))).toBe(VERSION)
-    // Downloaded next to tgmcp, so the swap is a rename; and gone afterwards.
+    // Downloaded next to tgmcp, so the swap is a rename; the crashed one's folder gone first, and this one's afterwards.
     expect(workDuringDownload.length).toBe(1)
+    expect(workDuringDownload).not.toContain('.tgmcp-update-crashed')
     expect(workFolders()).toEqual([])
 
     expect(s.daemon.state.stops).toBe(1)
@@ -274,15 +279,16 @@ describe('runUpdate', () => {
 
   test("a poll that gets no answer doesn't undo what was seen", async () => {
     let polls = 0
-    // Up before the swap, back on the new version at the first poll, then no answer at all.
+    // Up before the swap, back on the new version at the first poll after the stop, then no answer at all.
     const quiet: DaemonLink = {
-      status: async () => (++polls === 1 ? { version: VERSION, app: null } : polls === 2 ? { version: NEW, app: null } : null),
+      probe: async () => 'up',
+      status: async () => (++polls === 1 ? { version: NEW, app: null } : null),
       stopForUpdate: async () => true,
     }
     const s = setup({ appComesBack: false, deps: { daemon: quiet, waitMs: 300 } })
     const r = await run(s)
 
-    expect(polls).toBeGreaterThan(2)
+    expect(polls).toBeGreaterThan(1)
     expect(r.message).toBe(`tgmcp ${NEW} is installed and the daemon runs it, but the ${appName} didn't come back. Start it with \`tgmcp menubar\`. ${kept()}`)
   })
 
@@ -296,9 +302,10 @@ describe('runUpdate', () => {
     expect(appText(appPath())).toBe(NEW)
   })
 
-  test("a daemon that isn't running is neither stopped nor waited for", async () => {
+  test("a daemon that isn't running is neither stopped nor waited for, and nor is the app", async () => {
     let stops = 0
     const down: DaemonLink = {
+      probe: async () => 'down',
       status: async () => null,
       stopForUpdate: async () => {
         stops++
@@ -306,13 +313,85 @@ describe('runUpdate', () => {
       },
     }
     // A long wait would time the test out: there must be none.
-    const s = setup({ appRunning: false, deps: { daemon: down, waitMs: 60_000 } })
+    const s = setup({ appComesBack: false, deps: { daemon: down, waitMs: 60_000 } })
     const r = await run(s)
 
     expect(r).toMatchObject({ ok: true, message: `Updated to tgmcp ${NEW}. The daemon isn't running: start it with \`tgmcp daemon\`.` })
     expect(stops).toBe(0)
+    // The app still restarts on its new files; it just can't be seen without a daemon.
+    expect(s.restarts).toEqual([appPath()])
     expect(read(exe())).toBe(`tgmcp ${NEW} (release build)\n`)
     expect(readProgress(home)?.phase).toBe('done')
+  })
+
+  test('an app that could not be restarted is reported without waiting for it', async () => {
+    // A long wait would time the test out: only the daemon, which comes back at once, is waited for.
+    const s = setup({
+      deps: {
+        waitMs: 60_000,
+        restartApp: () => {
+          throw new Error('no Run value')
+        },
+      },
+    })
+    const r = await run(s)
+
+    expect(r).toMatchObject({
+      ok: false,
+      message: `tgmcp ${NEW} is installed and the daemon runs it, but the ${appName} didn't come back. Start it with \`tgmcp menubar\`. ${kept()}`,
+    })
+    expect(s.daemon.state.stops).toBe(1)
+  })
+
+  test('a daemon that refuses to stop is reported as still running the old version', async () => {
+    const s = setup()
+    s.deps.daemon = daemonLink(s.daemon.port, BRIDGE_TOKEN, 'another ui-token')
+    const r = await run(s)
+
+    const restart = onWindows
+      ? 'Stop it and run `tgmcp daemon` again.'
+      : 'Restart it with `tgmcp restart`, or if it runs in a terminal, stop it and run `tgmcp daemon` again.'
+    expect(r).toMatchObject({
+      ok: false,
+      message: `tgmcp ${NEW} is installed, but the running daemon didn't stop, so it still runs the old version. ${restart} ${kept()}`,
+    })
+    expect(s.daemon.state.stops).toBe(0)
+    expect(read(exe())).toBe(`tgmcp ${NEW} (release build)\n`)
+    expect(readProgress(home)?.phase).toBe('failed')
+  })
+
+  test.each([
+    ['refuses our token', BRIDGE_TOKEN.toUpperCase(), UI_TOKEN],
+    ['gets no token', null, UI_TOKEN],
+    ['gets no ui-token', BRIDGE_TOKEN, null],
+  ])('refuses before the swap when the daemon answers but %s', async (_what, token, uiToken) => {
+    const s = setup()
+    s.deps.daemon = daemonLink(s.daemon.port, token, uiToken)
+    const r = await run(s)
+
+    expect(r.ok).toBe(false)
+    expect(r.message).toContain("can't reach it with its settings")
+    expect(r.message).toContain('TELEGRAM_MCP_SECRET_STORE')
+    expect(r.message).toContain('Nothing was changed.')
+    // Refused before GitHub is asked: there is nothing to download for.
+    expect(s.calls).toEqual([])
+    expect(s.daemon.state.stops).toBe(0)
+    untouched()
+  })
+
+  test('refuses at the swap a daemon that became unreachable during the download', async () => {
+    let probes = 0
+    const s = setup()
+    const real = s.daemon.link
+    // Reachable at the start, not any more when it counts.
+    s.deps.daemon = { ...real, probe: async () => (++probes === 1 ? real.probe() : 'unreachable') }
+    const r = await run(s)
+
+    expect(probes).toBe(2)
+    expect(r.ok).toBe(false)
+    expect(r.message).toContain("can't reach it with its settings")
+    expect(s.calls).toContain(`${DOWNLOAD}/${ARCHIVE}`)
+    untouched()
   })
 
   test('refuses a source build', async () => {
@@ -414,6 +493,27 @@ describe('runUpdate', () => {
     expect(s.restarts).toEqual([])
     expect(readProgress(home)).toMatchObject({ phase: 'failed', message: r.message })
     expect(lockHeld(home)).toBe(false)
+  })
+})
+
+describe('platform helpers', () => {
+  test('splitCommandLine reads what the tray writes in its Run value (tray/Core/CommandLine.cs)', () => {
+    expect(splitCommandLine('"C:\\Program Files\\T\\TelegramMCPTray.exe" --home "C:\\Users\\Ann Lee\\x" --port 47901')).toEqual([
+      'C:\\Program Files\\T\\TelegramMCPTray.exe',
+      '--home',
+      'C:\\Users\\Ann Lee\\x',
+      '--port',
+      '47901',
+    ])
+    // The cases CommandLineTests.cs quotes, read back.
+    expect(splitCommandLine('x "C:\\dir with space\\\\" C:\\plain\\ "say \\"hi\\"" ""')).toEqual(['x', 'C:\\dir with space\\', 'C:\\plain\\', 'say "hi"', ''])
+    expect(splitCommandLine('  a\tb  ')).toEqual(['a', 'b'])
+    expect(splitCommandLine('')).toEqual([])
+  })
+
+  test('jobRunning: a live process, not just a loaded job', () => {
+    expect(jobRunning('com.telegram-mcp.menubar = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}')).toBe(true)
+    expect(jobRunning('com.telegram-mcp.menubar = {\n\tactive count = 0\n\tstate = not running\n\tlast exit code = 0\n}')).toBe(false)
   })
 })
 

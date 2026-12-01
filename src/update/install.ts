@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { accessSync, constants, lstatSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { getPaths, getPort } from '../shared/paths'
 import { VERSION, isCompiled } from '../shared/runtime'
@@ -21,6 +21,11 @@ const POLL_MS = 1000
 const STATUS_TIMEOUT_MS = 3000
 const STOP_TIMEOUT_MS = 5000
 const UNCHANGED = 'Nothing was changed.'
+const WORK_PREFIX = '.tgmcp-update-'
+const UNREACHABLE =
+  "A daemon is running, but this tgmcp can't reach it with its settings, so it couldn't restart it on the new version. " +
+  'Run the update with the same TELEGRAM_MCP_HOME, TELEGRAM_MCP_PORT and TELEGRAM_MCP_SECRET_STORE as the daemon, or use Update in the menu bar or tray app. ' +
+  UNCHANGED
 
 /** What the daemon's /status says about the update: the version it runs, and the app it last heard from. */
 export interface DaemonStatus {
@@ -28,7 +33,18 @@ export interface DaemonStatus {
   app: { kind: string; version: string; seenAt: string } | null
 }
 
+/**
+ * Whether a daemon runs, and whether this tgmcp can work with it:
+ * - `down`: nothing answers the open `GET /health`;
+ * - `unreachable`: something answers, but `/status` won't give us an answer with our `token`, or
+ *   there is no `ui-token` to ask it to stop (this tgmcp runs with other settings than the daemon);
+ * - `up`: both work.
+ */
+export type DaemonReach = 'down' | 'unreachable' | 'up'
+
 export interface DaemonLink {
+  /** Asked before the swap: whether there is a daemon to stop, and whether this tgmcp can stop it. */
+  probe(): Promise<DaemonReach>
   /** `GET /status` with the bridge `token`. Null when no daemon answers, or it refuses. */
   status(): Promise<DaemonStatus | null>
   /** `POST /admin/update/stop` with the `ui-token`: the daemon exits so whatever runs it starts the new file. True when it agreed. */
@@ -56,23 +72,34 @@ function parseStatus(body: unknown): DaemonStatus {
  */
 export function daemonLink(port: number, token: string | null, uiToken: string | null): DaemonLink {
   const base = `http://127.0.0.1:${port}`
-  return {
-    async status() {
-      if (!token) return null
-      try {
-        const res = await fetch(`${base}/status`, {
-          headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
-        })
-        if (!res.ok) {
-          await res.body?.cancel()
-          return null
-        }
-        return parseStatus(await res.json())
-      } catch {
+  const status = async (): Promise<DaemonStatus | null> => {
+    if (!token) return null
+    try {
+      const res = await fetch(`${base}/status`, {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+      })
+      if (!res.ok) {
+        await res.body?.cancel()
         return null
       }
+      return parseStatus(await res.json())
+    } catch {
+      return null
+    }
+  }
+  return {
+    async probe() {
+      try {
+        // Any answer at all means the port is taken: by a daemon this tgmcp may not be able to talk to.
+        const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) })
+        await res.body?.cancel()
+      } catch {
+        return 'down'
+      }
+      return uiToken && (await status()) !== null ? 'up' : 'unreachable'
     },
+    status,
     async stopForUpdate() {
       if (!uiToken) return false
       try {
@@ -220,6 +247,17 @@ function preflight(deps: InstallDeps): string | null {
   return null
 }
 
+/** Removes download folders beside tgmcp. Only a crashed update leaves one: the lock is ours, so none is in use. */
+function removeLeftovers(dir: string): void {
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(WORK_PREFIX)) rmSync(join(dir, name), { recursive: true, force: true })
+    }
+  } catch {
+    // Untidy, not harmful: the update doesn't need them gone.
+  }
+}
+
 /** Shared with runUpdate's cleanup and its last-resort error message. */
 interface Work {
   /** The download folder beside tgmcp, removed at the end. */
@@ -274,6 +312,9 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
   const refusal = preflight(deps)
   if (refusal) return r.end(false, refusal)
   const triple = deps.triple! // preflight refuses a null one
+  removeLeftovers(dirname(deps.execPath))
+  // Asked again just before the swap, which is what counts; this only saves a download that couldn't be used.
+  if ((await deps.daemon.probe()) === 'unreachable') return r.end(false, UNREACHABLE)
 
   r.step('checking', 'Checking GitHub for the latest release…')
   let rel: ReleaseInfo | null
@@ -297,7 +338,7 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
   let archive: string
   let sha256: string
   try {
-    work.dir = mkdtempSync(join(dirname(deps.execPath), '.tgmcp-update-'))
+    work.dir = mkdtempSync(join(dirname(deps.execPath), WORK_PREFIX))
     archive = join(work.dir, assets.archive.name)
     sha256 = new TextDecoder().decode(await getAllowed(assets.checksum.url, deps.github, SHA256_MAX_BYTES))
     await downloadTo(assets.archive.url, archive, ARCHIVE_MAX_BYTES, deps.github)
@@ -320,8 +361,10 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
   if (deps.app && staged.app) items.push({ current: deps.app.path, staged: staged.app, backup: backupName(deps.app.path, deps.platform) })
 
   r.step('installing', `Installing tgmcp ${v}…`)
-  // Asked before the swap, while the old daemon answers: with none running there is nothing to stop or wait for.
-  const daemonWasUp = (await deps.daemon.status()) !== null
+  // Asked right before the swap, while the old daemon answers: with none running there is nothing to stop
+  // or wait for. One this tgmcp can't stop would keep running the old version, so that is refused here.
+  const reach = await deps.daemon.probe()
+  if (reach === 'unreachable') return r.end(false, UNREACHABLE)
   try {
     swapAll(items)
   } catch (e) {
@@ -331,55 +374,66 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
   }
   work.installed = { version: v, backups: items.map(i => i.backup).filter(exists) }
 
-  return restartAndWait(o, r, v, daemonWasUp, work.installed.backups)
+  return restartAndWait(o, r, v, reach === 'up', work.installed.backups)
 }
 
-/** Restarts the daemon (if it was running) and the app (if it was), waits for both on `v`, and says how it went. */
+/**
+ * Restarts the daemon (if it was running) and the app (if it was), waits for both on `v`, and says
+ * how it went. The app is seen through the daemon, which keeps the version each app last reported:
+ * with no daemon, or an app that couldn't be restarted, there is no app to wait for.
+ */
 async function restartAndWait(o: RunOptions, r: Reporter, v: string, daemonWasUp: boolean, backups: string[]): Promise<UpdateResult> {
   const { deps } = o
   const app = deps.app?.running ? deps.app : null
-  const who = [daemonWasUp ? 'the daemon' : null, app ? `the ${appName(app)}` : null].filter(Boolean).join(' and ')
+  const kept = `The old version is kept as ${backups.join(' and ')}.`
+  const who = (withApp: boolean) => [daemonWasUp ? 'the daemon' : null, app && withApp ? `the ${appName(app)}` : null].filter(Boolean).join(' and ')
 
-  if (who) r.step('restarting', `Restarting ${who}…`)
-  if (daemonWasUp && !(await deps.daemon.stopForUpdate())) {
-    o.out("The daemon didn't take the request to stop. Waiting in case it restarts anyway.")
-  }
+  if (daemonWasUp || app) r.step('restarting', `Restarting ${who(true)}…`)
+  const stopped = daemonWasUp && (await deps.daemon.stopForUpdate())
+  // The app restarts even when the daemon refused to stop: the message asks the person to restart the
+  // daemon, and after that a new app is what works with it (an old one gets 403 from a new daemon).
+  let appRestarted = false
   if (app) {
     try {
       deps.restartApp(app)
+      appRestarted = true
     } catch (e) {
       o.out(`Couldn't restart the ${appName(app)}: ${sentence(why(e))}`)
     }
   }
+  const appMissing = app && `the ${appName(app)} didn't come back. Start it with \`tgmcp menubar\``
 
-  // The app is seen through the daemon: the daemon keeps the version each app last reported. `last`
-  // is the last answer the daemon gave, so one poll that times out doesn't undo what was seen.
-  let last: DaemonStatus | null = null
-  if (who) {
-    const keychain =
+  if (daemonWasUp && !stopped) {
+    const restart =
       deps.platform === 'darwin'
-        ? ` If macOS asks whether ${app ? 'tgmcp and Telegram MCP' : 'tgmcp'} may use the "telegram-mcp" Keychain item, choose Always Allow.`
-        : ''
-    r.step('restarting', `Waiting for ${who} to start on tgmcp ${v}…${keychain}`)
-    const deadline = deps.now() + deps.waitMs
-    for (;;) {
-      last = (await deps.daemon.status()) ?? last
-      if ((!daemonWasUp || last?.version === v) && (!app || last?.app?.version === v)) break
-      const left = deadline - deps.now()
-      if (left <= 0) break
-      await deps.sleep(Math.min(POLL_MS, left))
-    }
+        ? 'Restart it with `tgmcp restart`, or if it runs in a terminal, stop it and run `tgmcp daemon` again.'
+        : 'Stop it and run `tgmcp daemon` again.'
+    return r.end(false, `tgmcp ${v} is installed, but the running daemon didn't stop, so it still runs the old version. ${restart} ${kept}`)
+  }
+  if (!daemonWasUp) {
+    if (appMissing && !appRestarted) return r.end(false, `tgmcp ${v} is installed, but ${appMissing}, and the daemon with \`tgmcp daemon\`. ${kept}`)
+    return r.end(true, `Updated to tgmcp ${v}. The daemon isn't running: start it with \`tgmcp daemon\`.`)
   }
 
-  const kept = `The old version is kept as ${backups.join(' and ')}.`
-  const daemonBack = last?.version === v
-  if (daemonWasUp && !daemonBack) {
+  // `last` is the last answer the daemon gave, so one poll that times out doesn't undo what was seen.
+  let last: DaemonStatus | null = null
+  const keychain =
+    deps.platform === 'darwin'
+      ? ` If macOS asks whether ${appRestarted ? 'tgmcp and Telegram MCP' : 'tgmcp'} may use the "telegram-mcp" Keychain item, choose Always Allow.`
+      : ''
+  r.step('restarting', `Waiting for ${who(appRestarted)} to start on tgmcp ${v}…${keychain}`)
+  const deadline = deps.now() + deps.waitMs
+  for (;;) {
+    last = (await deps.daemon.status()) ?? last
+    if (last?.version === v && (!appRestarted || last.app?.version === v)) break
+    const left = deadline - deps.now()
+    if (left <= 0) break
+    await deps.sleep(Math.min(POLL_MS, left))
+  }
+
+  if (last?.version !== v) {
     return r.end(false, `tgmcp ${v} is installed, but the daemon didn't come back. Start it again with \`tgmcp daemon\`. ${kept}`)
   }
-  // It wasn't running before and still isn't on the new version. Without it, the app has nothing to report to.
-  if (!daemonBack) return r.end(true, `Updated to tgmcp ${v}. The daemon isn't running: start it with \`tgmcp daemon\`.`)
-  if (app && last?.app?.version !== v) {
-    return r.end(false, `tgmcp ${v} is installed and the daemon runs it, but the ${appName(app)} didn't come back. Start it with \`tgmcp menubar\`. ${kept}`)
-  }
+  if (appMissing && last.app?.version !== v) return r.end(false, `tgmcp ${v} is installed and the daemon runs it, but ${appMissing}. ${kept}`)
   return r.end(true, `Updated to tgmcp ${v}.`)
 }
