@@ -39,6 +39,14 @@ static class Instance
 
     public static void AskToShow() => Signal(ShowEvent);
 
+    /// <summary>Whether a copy runs (`--is-running`, which the updater asks before it restarts the app).</summary>
+    public static bool IsRunning()
+    {
+        if (!Mutex.TryOpenExisting(MutexName, out var m)) return false;
+        m.Dispose();
+        return true;
+    }
+
     /// <summary>Asks a running copy to quit and waits for it to be gone. True if none is left.</summary>
     public static bool AskToQuit(TimeSpan wait)
     {

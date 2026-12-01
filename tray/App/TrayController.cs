@@ -18,6 +18,12 @@ sealed class TrayController : IDisposable
     readonly PanelWindow _panel;
     readonly Toasts _toasts;
     readonly PageAlarm _alarm;
+    readonly DaemonApi _api;
+    readonly Settings _settings;
+    /// <summary>Null when this app doesn't run the daemon (--no-keep-daemon, or no tgmcp.exe beside it).</summary>
+    readonly DaemonKeeper? _keeper;
+    readonly string? _daemonExe;
+    bool _keeping;
     Icon? _current;
     IconState? _shownState;
     bool _shownDark;
@@ -26,13 +32,20 @@ sealed class TrayController : IDisposable
     {
         _alarm = new PageAlarm(settings.Home);
         ITokenSource tokens = settings.FileSecrets ? new FileTokenSource(settings.UiTokenFile) : new CredentialTokenSource(settings.UiTokenTarget);
-        _vm = new PanelViewModel(new DaemonApi(new HttpClient(), settings.Port, tokens), settings);
+        _settings = settings;
+        _api = new DaemonApi(new HttpClient(), settings.Port, tokens, appVersion: UpdatesVM.AppVersion);
+        _vm = new PanelViewModel(_api, settings);
+        _daemonExe = settings.KeepDaemon ? DaemonProcess.Find() : null;
+        _keeper = _daemonExe is null ? null : new DaemonKeeper();
         _panel = new PanelWindow { DataContext = _vm };
         _toasts = new Toasts(IconRenderer.NotificationLogo());
 
         _vm.Polled += OnPolled;
         _vm.QuitRequested += () => Exit?.Invoke();
         _toasts.Activated += OnNotification;
+        _toasts.NoticeActivated += () => Application.Current.Dispatcher.InvokeAsync(() => ShowPanel(contacts: false));
+        _vm.Updates.Announce += r => _toasts.ShowNotice("update", $"tgmcp {r.Version} is out", "Open the tray app to update: tgmcp and this app update together.");
+        _vm.Updates.Finished += text => _toasts.ShowNotice("updated", "tgmcp", text);
         _alarm.Act += (id, ack, minutes) =>
         {
             // Quiet at once; the next poll brings back anything still ringing.
@@ -110,8 +123,42 @@ sealed class TrayController : IDisposable
         });
     }
 
+    /// <summary>Starts the daemon when none answers (spec: the tray keeps it running on Windows).</summary>
+    async System.Threading.Tasks.Task KeepDaemonAsync()
+    {
+        if (_keeper is null || _daemonExe is null || _keeping) return;
+        _keeping = true;
+        try
+        {
+            var healthy = _vm.Reachable || await _api.HealthAsync();
+            switch (_keeper.Observe(healthy))
+            {
+                case KeeperAction.Start:
+                    try
+                    {
+                        DaemonProcess.Start(_daemonExe, _settings);
+                        Log.Write($"started the daemon: {_daemonExe} daemon");
+                    }
+                    catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or System.IO.IOException)
+                    {
+                        Log.Write($"could not start the daemon: {e.Message}");
+                    }
+                    break;
+                case KeeperAction.GiveUp:
+                    Log.Write(DaemonKeeper.KeepsStopping);
+                    _toasts.ShowNotice("daemon", "Telegram MCP", DaemonKeeper.KeepsStopping);
+                    break;
+            }
+        }
+        finally
+        {
+            _keeping = false;
+        }
+    }
+
     void OnPolled()
     {
+        _ = KeepDaemonAsync();
         UpdateIcon();
         _icon.Text = Presenter.Tooltip(_vm.State, _vm.Reachable, _vm.Problem);
         if (_vm.Reachable && _vm.State is { } s)

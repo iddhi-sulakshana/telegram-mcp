@@ -817,7 +817,7 @@
                 </Border>
             </StackPanel>
 
-            <!-- Footer. (No Restart: on Windows nothing supervises the daemon yet.) -->
+            <!-- Footer. (No Restart button: the tray starts the daemon again by itself when it stops.) -->
             <DockPanel DockPanel.Dock="Bottom" Margin="18,0,12,12">
                 <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Command="{Binding Quit}" ToolTip="Quit the tray app (the daemon keeps running)">
                     <StackPanel Orientation="Horizontal">
@@ -825,8 +825,34 @@
                         <TextBlock Text="Quit" />
                     </StackPanel>
                 </Button>
+                <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Command="{Binding Updates.Check}" Margin="0,0,6,0"
+                        ToolTip="Ask GitHub whether a newer tgmcp is out">
+                    <TextBlock Text="Check for updates" />
+                </Button>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding Updates.VersionText}" FontSize="10" Foreground="{DynamicResource Fg3}" VerticalAlignment="Center" Margin="0,0,8,0" />
                 <TextBlock Text="Esc closes · Ctrl+1–4 switch tabs · Ctrl+F finds a contact" FontSize="10" Foreground="{DynamicResource Fg3}" VerticalAlignment="Center" />
             </DockPanel>
+
+            <!-- A newer tgmcp, or an update running, and the app and daemon on different versions. -->
+            <StackPanel DockPanel.Dock="Top" Margin="18,10,18,0">
+                <Border Style="{StaticResource CardStyle}" Padding="12,8" Visibility="{Binding Updates.Banner, Converter={StaticResource IfSet}}">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Command="{Binding Updates.Install}"
+                                Visibility="{Binding Updates.CanInstall, Converter={StaticResource Visible}}"
+                                ToolTip="Install it: the daemon and this app restart on the new version">
+                            <TextBlock Text="Update…" FontWeight="SemiBold" />
+                        </Button>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource IconButton}" Command="{Binding Updates.OpenNotes}" Margin="0,0,6,0"
+                                Visibility="{Binding Updates.HasNotes, Converter={StaticResource Visible}}" ToolTip="What's new, on GitHub">
+                            <TextBlock Text="Release notes" />
+                        </Button>
+                        <TextBlock Text="{Binding Updates.Banner}" FontWeight="SemiBold" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource CardStyle}" Padding="12,8" Margin="0,6,0,0" Visibility="{Binding Updates.Mismatch, Converter={StaticResource IfSet}}">
+                    <TextBlock Text="{Binding Updates.Mismatch}" TextWrapping="Wrap" />
+                </Border>
+            </StackPanel>
 
             <!-- The middle scrolls when it would run past the screen; header and footer stay put. -->
             <ScrollViewer x:Name="Middle" Style="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,14,0,10" Focusable="False"

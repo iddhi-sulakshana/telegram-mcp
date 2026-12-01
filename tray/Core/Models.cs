@@ -80,7 +80,11 @@ public sealed record UiState(
     UiAway? Away = null,
     /// <summary>The footer's text even while it's off. Null from a daemon older than the footer editor.</summary>
     string? FooterText = null,
-    bool? FooterOn = null);
+    bool? FooterOn = null,
+    /// <summary>The update check. Null from a daemon older than the updater.</summary>
+    UiUpdate? Update = null,
+    /// <summary>The app as the daemon last saw it (this tray, normally).</summary>
+    UiAppSeen? App = null);
 
 /// <summary>
 /// The away auto-reply settings and where the clock puts them (UiAway in src/shared/protocol.ts).

@@ -99,4 +99,15 @@ public class SettingsTests
     {
         Assert.Equal(["--home", DefaultHome], Settings.Load([], Env(), Profile).LaunchArgs());
     }
+
+    [Fact]
+    public void The_tray_keeps_the_daemon_running_unless_told_not_to()
+    {
+        Assert.True(Settings.Load([], Env(), Profile).KeepDaemon);
+        var off = Settings.Load(["--no-keep-daemon"], Env(), Profile);
+        Assert.False(off.KeepDaemon);
+        Assert.Contains("--no-keep-daemon", off.LaunchArgs());
+        Assert.DoesNotContain("--no-keep-daemon", Settings.Load([], Env(), Profile).LaunchArgs());
+        Assert.False(Settings.Load([], Env(("TELEGRAM_MCP_KEEP_DAEMON", "off")), Profile).KeepDaemon);
+    }
 }
