@@ -93,6 +93,16 @@ const ChatCreationSchema = z.looseObject({
 })
 export type ChatCreationConfig = z.infer<typeof ChatCreationSchema>
 
+/**
+ * The daemon's own look for a newer release. `check: false` turns off every automatic one; an explicit
+ * check from the app or `tgmcp update --check` still works. Only the owner sets it, by hand (the daemon
+ * isn't started from a shell, so an environment variable wouldn't reach it); no tool changes it.
+ */
+const UpdatesSchema = z.looseObject({
+  check: z.boolean().default(true),
+})
+export type UpdatesConfig = z.infer<typeof UpdatesSchema>
+
 /** "~", "~/x" or "~\\x" (the home folder and what is under it), or an absolute path. */
 function isProtectedDir(p: string): boolean {
   return p === '~' || /^~[\\/]/.test(p) || isAbsolute(p)
@@ -142,6 +152,7 @@ export const ConfigSchema = z.looseObject({
   moderation: ModerationSchema.prefault({}),
   chatCreation: ChatCreationSchema.prefault({}),
   files: FilesSchema.prefault({}),
+  updates: UpdatesSchema.prefault({}),
   /** Off (empty) by default: no chat has a desk, and every session hears what it watches. */
   desks: z
     .record(z.string().regex(DESK_NAME_RE, 'a desk name is 1 to 32 lowercase letters, digits, - and _'), DeskSchema)
@@ -164,6 +175,7 @@ export const DEFAULT_CONFIG_TEXT = `${JSON.stringify(
     away: { enabled: false, quietMinutes: 30, schedules: DEFAULT_SCHEDULES },
     moderation: { enabled: false, moderators: DEFAULT_MODERATORS, defaultMinutes: 60, maxMinutes: 1440 },
     chatCreation: { enabled: false },
+    updates: { check: true },
   },
   null,
   2,
