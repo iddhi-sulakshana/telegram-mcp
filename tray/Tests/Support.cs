@@ -37,6 +37,8 @@ sealed class StubHandler : HttpMessageHandler
 {
     readonly Queue<Func<HttpResponseMessage>> _answers = new();
     public List<(HttpMethod Method, Uri Uri, string? Auth, string? Body)> Requests { get; } = [];
+    /// <summary>The X-Tgmcp-App header of each request, in order (null when absent).</summary>
+    public List<string?> Apps { get; } = [];
 
     public StubHandler Answer(HttpStatusCode code, string body)
     {
@@ -54,6 +56,7 @@ sealed class StubHandler : HttpMessageHandler
     {
         var body = req.Content is null ? null : await req.Content.ReadAsStringAsync(ct);
         Requests.Add((req.Method, req.RequestUri!, req.Headers.Authorization?.ToString(), body));
+        Apps.Add(req.Headers.TryGetValues("X-Tgmcp-App", out var app) ? app.FirstOrDefault() : null);
         return _answers.Dequeue()();
     }
 }

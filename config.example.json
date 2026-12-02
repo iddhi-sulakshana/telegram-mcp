@@ -46,6 +46,9 @@
   "files": {
     "protectedDirs": ["~/work/clients", "/srv/backups"]
   },
+  "updates": {
+    "check": true
+  },
   "desks": {
     "desk": { "chats": [] }
   }

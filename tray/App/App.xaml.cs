@@ -15,6 +15,8 @@ namespace TelegramMCPTray;
 ///   TelegramMCPTray.exe --install [same options]   start at login with these options, then exit
 ///   TelegramMCPTray.exe --uninstall                stop starting at login, quit the running copy
 ///   TelegramMCPTray.exe --quit                     quit the running copy
+///   TelegramMCPTray.exe --is-running               exit 0 if a copy runs, 1 if not (the updater asks)
+///   TelegramMCPTray.exe --no-keep-daemon           don't start the daemon when none answers
 /// </summary>
 public partial class App : Application
 {
@@ -43,6 +45,11 @@ public partial class App : Application
                 Shutdown(Instance.AskToQuit(TimeSpan.FromSeconds(5)) ? 0 : 1);
                 return;
             }
+            if (args.Contains("--is-running"))
+            {
+                Shutdown(Instance.IsRunning() ? 0 : 1);
+                return;
+            }
             if (args.Contains("--quit"))
             {
                 Shutdown(Instance.AskToQuit(TimeSpan.FromSeconds(5)) ? 0 : 1);
@@ -57,6 +64,12 @@ public partial class App : Application
         }
 
         _single = Instance.TryOwn();
+        // Just after an update the old copy may still be letting go: give it a moment.
+        for (var i = 0; _single is null && i < 10; i++)
+        {
+            Thread.Sleep(200);
+            _single = Instance.TryOwn();
+        }
         if (_single is null)
         {
             Instance.AskToShow();

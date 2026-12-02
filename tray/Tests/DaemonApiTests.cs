@@ -15,7 +15,67 @@ public class DaemonApiTests
 
     static CancellationToken Ct => TestContext.Current.CancellationToken;
 
-    DaemonApi Api(ITokenSource tokens) => new(new HttpClient(_net), 47901, tokens, _time);
+    DaemonApi Api(ITokenSource tokens, string? appVersion = null) => new(new HttpClient(_net), 47901, tokens, _time, appVersion);
+
+    [Fact]
+    public async Task Every_request_says_which_app_and_version()
+    {
+        _net.Answer(HttpStatusCode.OK, StateJson).Answer(HttpStatusCode.OK, "{\"ok\":true}");
+        var api = Api(new FakeTokens(Good), "1.3.0");
+
+        await api.PollAsync(Ct);
+        await api.MarkUpdateSeenAsync("1.4.0", Ct);
+
+        Assert.Equal(["tray/1.3.0", "tray/1.3.0"], _net.Apps);
+    }
+
+    [Fact]
+    public async Task InstallUpdateAsync_posts_the_version()
+    {
+        _net.Answer(HttpStatusCode.Accepted, "{\"ok\":true}");
+
+        var r = await Api(new FakeTokens(Good)).InstallUpdateAsync("1.4.0", Ct);
+
+        Assert.True(r.Ok);
+        var req = Assert.Single(_net.Requests);
+        Assert.Equal(HttpMethod.Post, req.Method);
+        Assert.Equal("http://127.0.0.1:47901/ui/update/install", req.Uri.ToString());
+        Assert.Equal("{\"version\":\"1.4.0\"}", req.Body);
+    }
+
+    [Fact]
+    public async Task A_refused_install_says_why()
+    {
+        _net.Answer(HttpStatusCode.Conflict, "{\"ok\":false,\"status\":409,\"message\":\"The latest release is tgmcp 1.4.1.\"}");
+
+        var r = await Api(new FakeTokens(Good)).InstallUpdateAsync("1.4.0", Ct);
+
+        Assert.False(r.Ok);
+        Assert.Equal("The latest release is tgmcp 1.4.1.", r.Text);
+    }
+
+    [Fact]
+    public async Task CheckUpdateAsync_reads_the_view()
+    {
+        _net.Answer(HttpStatusCode.OK, "{\"current\":\"1.3.0\",\"releaseBuild\":true,\"latest\":{\"version\":\"1.4.0\",\"notesUrl\":\"u\",\"publishedAt\":\"p\"},\"checkedAt\":\"c\",\"announce\":true,\"progress\":null}");
+
+        var u = await Api(new FakeTokens(Good)).CheckUpdateAsync(Ct);
+
+        Assert.Equal("1.4.0", u!.Latest!.Version);
+        Assert.Equal("http://127.0.0.1:47901/ui/update/check", Assert.Single(_net.Requests).Uri.ToString());
+    }
+
+    [Fact]
+    public async Task Health_needs_no_token_and_says_whether_the_daemon_answers()
+    {
+        _net.Answer(HttpStatusCode.OK, "{\"ok\":true,\"service\":\"telegram-mcp\"}").Refuse();
+        var api = Api(new FakeTokens(Missing));
+
+        Assert.True(await api.HealthAsync(Ct));
+        Assert.False(await api.HealthAsync(Ct));
+        Assert.Equal("http://127.0.0.1:47901/health", _net.Requests[0].Uri.ToString());
+        Assert.Null(_net.Requests[0].Auth);
+    }
 
     [Fact]
     public async Task Poll_asks_the_local_daemon_with_the_token()

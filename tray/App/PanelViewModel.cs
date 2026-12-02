@@ -65,6 +65,8 @@ public sealed class PanelViewModel : Observable
     {
         _api = api;
         _settings = settings;
+        Updates = new UpdatesVM(api);
+        Updates.Say += ShowFlash;
         AvatarPhotos.Use(chatId => _api.AvatarAsync(chatId));
         _timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(2) };
         _timer.Tick += async (_, _) => await PollAsync();
@@ -126,6 +128,9 @@ public sealed class PanelViewModel : Observable
         });
         SetFilter = new Command(p => Filter = p switch { "on" => ListenFilter.On, "off" => ListenFilter.Off, _ => ListenFilter.All });
     }
+
+    /// <summary>The update line, Check for updates and the confirmation.</summary>
+    public UpdatesVM Updates { get; }
 
     /// <summary>After every poll: the tray icon, tooltip and notifications follow.</summary>
     public event Action? Polled;
@@ -768,6 +773,7 @@ public sealed class PanelViewModel : Observable
         Problem = r.Problem;
         if (r.State is { } s) State = s;
         Refresh();
+        Updates.Apply(r.State);
         Polled?.Invoke();
     }
 

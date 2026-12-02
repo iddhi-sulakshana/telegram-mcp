@@ -459,6 +459,11 @@ export class Service {
     if (features.includes('create')) this.#uiCreateSeen = this.#uiSeen
   }
 
+  /** Drafts waiting for a person's answer now; a daemon restart (an update) drops them. */
+  waitingApprovals(): number {
+    return this.d.approvals.list().length
+  }
+
   /** The menu bar app polls every 2 s; a few missed polls and approvals fall back to the dialog. */
   uiActive(): boolean {
     return Date.now() - this.#uiSeen < 10_000

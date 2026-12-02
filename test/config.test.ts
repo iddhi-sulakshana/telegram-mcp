@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ConfigStore, isListed, parseConfig, rawId, resolveRef, validateNickname } from '../src/shared/config'
+import { ConfigStore, DEFAULT_CONFIG_TEXT, isListed, parseConfig, rawId, resolveRef, validateNickname } from '../src/shared/config'
 import { USERNAME_RE } from '../src/shared/tools'
 
 const config = parseConfig(
@@ -133,6 +133,19 @@ describe('chatCreation', () => {
     expect(parseConfig(JSON.stringify({ chatCreation: { enabled: true } })).chatCreation.enabled).toBe(true)
     const example = parseConfig(readFileSync(join(import.meta.dir, '../config.example.json'), 'utf8'))
     expect(example.chatCreation.enabled).toBe(false)
+  })
+})
+
+describe('updates.check', () => {
+  test('on unless turned off, in a new config and in the example', () => {
+    expect(parseConfig('{}').updates.check).toBe(true)
+    expect(parseConfig('{"updates":{}}').updates.check).toBe(true)
+    expect(parseConfig(JSON.stringify({ updates: { check: false } })).updates.check).toBe(false)
+    expect(parseConfig(JSON.stringify({ updates: { check: true } })).updates.check).toBe(true)
+    expect(parseConfig(DEFAULT_CONFIG_TEXT).updates.check).toBe(true)
+    expect(JSON.parse(DEFAULT_CONFIG_TEXT).updates).toEqual({ check: true })
+    const example = parseConfig(readFileSync(join(import.meta.dir, '../config.example.json'), 'utf8'))
+    expect(example.updates.check).toBe(true)
   })
 })
 

@@ -68,7 +68,8 @@ public sealed record ActionResult(bool Ok, string Text, string? Nickname = null)
 /// bearer: the daemon refuses the sessions' token on these routes.
 /// Not thread-safe: the app calls it from the UI thread.
 /// </summary>
-public sealed class DaemonApi(HttpClient http, int port, ITokenSource tokens, TimeProvider? time = null)
+/// <param name="appVersion">Sent as X-Tgmcp-App: tray/&lt;version&gt; on every request, so the daemon can tell when the two differ.</param>
+public sealed class DaemonApi(HttpClient http, int port, ITokenSource tokens, TimeProvider? time = null, string? appVersion = null)
 {
     public const string NotRunning = "The daemon is not running. Start it with tgmcp daemon.";
     public const string Refused = "The daemon refused the request (token mismatch?).";
@@ -77,6 +78,7 @@ public sealed class DaemonApi(HttpClient http, int port, ITokenSource tokens, Ti
     /// <summary>Sent on every request: this app shows new-chat requests as Create / Deny, not as a send.</summary>
     public const string FeaturesHeader = "X-Tgmcp-Features";
     public const string Features = "create";
+    public const string AppHeader = "X-Tgmcp-App";
     static readonly TimeSpan Timeout = TimeSpan.FromSeconds(4);
 
     readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -215,7 +217,55 @@ public sealed class DaemonApi(HttpClient http, int port, ITokenSource tokens, Ti
         }
     }
 
-    sealed record Answer(bool? Ok, string? Text, string? Nickname);
+    /// <summary>Whether anything answers the open GET /health: a daemon is running (no token needed).</summary>
+    public async Task<bool> HealthAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            using var cts = WithTimeout(ct);
+            using var res = await http.SendAsync(new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/health"), cts.Token);
+            return res.IsSuccessStatusCode;
+        }
+        catch (Exception e) when (Unreachable(e, ct))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Check for updates now (POST /ui/update/check). Null when the daemon can't be asked.</summary>
+    public async Task<UiUpdate?> CheckUpdateAsync(CancellationToken ct = default)
+    {
+        if (Token() is not { } token) return null;
+        try
+        {
+            // GitHub may take a while: longer than the usual 4 s.
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(30));
+            using var res = await http.SendAsync(Request(HttpMethod.Post, "/ui/update/check", token, new JsonObject()), cts.Token);
+            if (res.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden) _token = null;
+            if (!res.IsSuccessStatusCode) return null;
+            return JsonSerializer.Deserialize<UiUpdate>(await res.Content.ReadAsStringAsync(cts.Token), Json.Options);
+        }
+        catch (Exception e) when (Unreachable(e, ct) || e is JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Install this release (POST /ui/update/install): the daemon starts `tgmcp update`, which restarts it and this app.</summary>
+    public Task<ActionResult> InstallUpdateAsync(string version, CancellationToken ct = default) =>
+        PostAsync("/ui/update/install", new JsonObject { ["version"] = version }, ok => ok ? $"Updating to tgmcp {version}…" : "Not updated.", ct);
+
+    /// <summary>This version's notification was shown: the daemon won't ask for another one for it.</summary>
+    public Task<ActionResult> MarkUpdateSeenAsync(string version, CancellationToken ct = default) =>
+        PostAsync("/ui/update/seen", new JsonObject { ["version"] = version }, ok => ok ? "Seen." : "Not saved.", ct);
+
+    /// <summary>How the last update ended was shown.</summary>
+    public Task<ActionResult> MarkUpdateResultShownAsync(CancellationToken ct = default) =>
+        PostAsync("/ui/update/seen", new JsonObject { ["progress"] = true }, ok => ok ? "Seen." : "Not saved.", ct);
+
+    /// <summary>Message: what the update routes say when they refuse.</summary>
+    sealed record Answer(bool? Ok, string? Text, string? Nickname, string? Message = null);
 
     /// <param name="fallback">The text when the daemon gave none, by whether it worked.</param>
     /// <param name="notFound">The text for a 404: a daemon without this route.</param>
@@ -236,7 +286,7 @@ public sealed class DaemonApi(HttpClient http, int port, ITokenSource tokens, Ti
             try { answer = JsonSerializer.Deserialize<Answer>(await res.Content.ReadAsStringAsync(cts.Token), Json.Options); }
             catch (JsonException) { }
             var ok = answer?.Ok ?? res.IsSuccessStatusCode;
-            return new(ok, answer?.Text ?? fallback(ok), answer?.Nickname);
+            return new(ok, answer?.Text ?? answer?.Message ?? fallback(ok), answer?.Nickname);
         }
         catch (Exception e) when (Unreachable(e, ct))
         {
@@ -251,6 +301,7 @@ public sealed class DaemonApi(HttpClient http, int port, ITokenSource tokens, Ti
         // The newer approval kinds this app shows as such (src/shared/protocol.ts, UI_FEATURES_HEADER):
         // without it the daemon keeps new-chat requests from it, since it would show one as a send.
         req.Headers.Add(FeaturesHeader, Features);
+        if (appVersion is not null) req.Headers.Add(AppHeader, $"tray/{appVersion}");
         if (body is not null) req.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
         return req;
     }

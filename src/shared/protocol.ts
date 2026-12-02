@@ -21,6 +21,8 @@ export interface PeerInfo {
  * An app that doesn't send it never sees a create card and can't decide one.
  */
 export const UI_FEATURES_HEADER = 'x-tgmcp-features'
+/** Which app is asking, and its version: `menubar/1.3.0` or `tray/1.3.0`. The daemon tells the user when it differs from its own. */
+export const UI_APP_HEADER = 'x-tgmcp-app'
 export type UiFeature = 'create'
 
 export interface MessageInfo {

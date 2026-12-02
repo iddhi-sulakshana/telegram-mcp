@@ -163,6 +163,48 @@ struct UiAway: Decodable, Equatable {
     let preview: String
 }
 
+/// A release newer than the daemon (UpdateView.latest in src/update/checker.ts).
+struct UiRelease: Decodable, Equatable {
+    let version: String
+    let notesUrl: String
+    let publishedAt: String
+}
+
+/// An update running or just finished (update.json). phase: checking … restarting, done, failed.
+struct UiUpdateProgress: Decodable, Equatable {
+    let from: String
+    let to: String
+    let phase: String
+    let message: String
+    let shown: Bool
+    /// When that update started: two attempts that end the same way are still two.
+    let startedAt: String?
+    var finished: Bool { phase == "done" || phase == "failed" }
+}
+
+/// The daemon's update check. Missing from a daemon older than the updater.
+struct UiUpdate: Decodable, Equatable {
+    let current: String
+    let releaseBuild: Bool
+    let latest: UiRelease?
+    let checkedAt: String?
+    let announce: Bool
+    let progress: UiUpdateProgress?
+    var running: Bool { progress.map { !$0.finished } ?? false }
+    /// The panel's update line: the progress while one runs, else the newer release.
+    var banner: String? {
+        if let p = progress, !p.finished { return p.message }
+        return latest.map { "tgmcp \($0.version) is out" }
+    }
+}
+
+/// The app as the daemon last saw it.
+struct UiAppSeen: Decodable, Equatable {
+    let kind: String
+    let version: String
+    let seenAt: String
+}
+
 struct UiState: Decodable {
     let telegram: TelegramState
     let configError: String?
@@ -177,6 +219,9 @@ struct UiState: Decodable {
     let pages: [UiPage]?
     /// Missing from a daemon older than this app; the Away page then asks for a restart.
     let away: UiAway?
+    /// Missing from a daemon older than the updater.
+    let update: UiUpdate?
+    let app: UiAppSeen?
 }
 
 /// The chats you last sent to, newest first, each with the messages sent there.
@@ -262,6 +307,8 @@ final class Store: ObservableObject {
     private let alarm = PageAlarm()
 
     static let olderContacts = "The daemon is older than this app. Restart it (Restart, below) to edit contacts."
+    /// This app's version, as the daemon is told it (X-Tgmcp-App): the daemon and the app update together.
+    static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
 
     let home: URL
     let port: Int
@@ -317,6 +364,7 @@ final class Store: ObservableObject {
         // The newer approval kinds this app shows as such (UI_FEATURES_HEADER in src/shared/protocol.ts):
         // without it the daemon keeps new-chat requests from it, since it would show one as a send.
         req.setValue("create", forHTTPHeaderField: "X-Tgmcp-Features")
+        req.setValue("menubar/\(Store.appVersion)", forHTTPHeaderField: "X-Tgmcp-App")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -347,6 +395,7 @@ final class Store: ObservableObject {
             problem = nil
             notifyNewApprovals(next.approvals)
             showPages(next.pages ?? [])
+            noticeUpdate(next.update)
         } catch {
             reachable = false
             problem = "The daemon is not running. It restarts by itself; or run tgmcp install."
@@ -690,6 +739,96 @@ final class Store: ObservableObject {
         NSWorkspace.shared.open(home.appendingPathComponent(name))
     }
 
+    // MARK: Updates
+
+    private var announced = Set<String>()
+    private var resultShown: String?
+
+    /// The app and the daemon on different versions: they update together.
+    var versionMismatch: String? {
+        guard let u = state?.update, u.current != Store.appVersion else { return nil }
+        return "The menu bar app is \(Store.appVersion), the daemon is \(u.current): update them together."
+    }
+
+    /// One notification per new version (the daemon says announce until told it was seen), and how
+    /// the last update ended, once.
+    private func noticeUpdate(_ u: UiUpdate?) {
+        guard let u else { return }
+        let center = UNUserNotificationCenter.current()
+        if u.announce, let l = u.latest, !announced.contains(l.version) {
+            announced.insert(l.version)
+            let content = UNMutableNotificationContent()
+            content.title = "tgmcp \(l.version) is out"
+            content.body = "Click to update: tgmcp and this app update together."
+            content.userInfo = ["update": l.version]
+            center.add(UNNotificationRequest(identifier: "update-\(l.version)", content: content, trigger: nil))
+            Task { _ = await self.post("/ui/update/seen", ["version": l.version]) }
+        }
+        if let p = u.progress, p.finished, !p.shown {
+            let key = "\(p.startedAt ?? "")|\(p.from)>\(p.to):\(p.phase)"
+            if resultShown != key {
+                resultShown = key
+                let content = UNMutableNotificationContent()
+                content.title = "tgmcp"
+                content.body = p.message
+                center.add(UNNotificationRequest(identifier: "updated-\(p.to)", content: content, trigger: nil))
+                Task { _ = await self.post("/ui/update/seen", ["progress": true]) }
+            }
+        }
+    }
+
+    /// A POST with a JSON answer: (status, body). Nil status when the daemon can't be asked.
+    private func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 4) async -> (Int?, [String: Any]?) {
+        guard var req = await request(path, method: "POST", body: body) else { return (nil, nil) }
+        req.timeoutInterval = timeout
+        guard let (data, resp) = try? await URLSession.shared.data(for: req) else { return (nil, nil) }
+        let code = (resp as? HTTPURLResponse)?.statusCode
+        if code == 401 || code == 403 { token = nil }
+        return (code, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    /// Check for updates now: the daemon asks GitHub.
+    func checkForUpdates() async {
+        let asked = Date()
+        let (code, obj) = await post("/ui/update/check", [:], timeout: 30)
+        guard code == 200, let obj, let data = try? JSONSerialization.data(withJSONObject: obj),
+              let u = try? JSONDecoder().decode(UiUpdate.self, from: data) else {
+            show("Couldn't ask the daemon to check for updates.", ok: false)
+            return
+        }
+        // The daemon answers with what it knows even when GitHub can't be reached: its check time says whether this check got through.
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let checkedNow = u.checkedAt.flatMap { iso.date(from: $0) }.map { $0 >= asked.addingTimeInterval(-1) } ?? false
+        show(u.latest.map { "tgmcp \($0.version) is out." }
+            ?? (checkedNow ? "tgmcp \(u.current) is the latest." : "Couldn't reach GitHub just now. No newer release is known."))
+        await poll()
+    }
+
+    /// Asks first (what updating costs), then has the daemon start the update; it restarts the daemon and this app.
+    func confirmUpdate() async {
+        guard let latest = state?.update?.latest else { return }
+        let waiting = state?.approvals.count ?? 0
+        let alert = NSAlert()
+        alert.messageText = "Update to tgmcp \(latest.version)?"
+        alert.informativeText = "Updating restarts the daemon: drafts waiting for approval are dropped (\(waiting) waiting now), and open Claude sessions reconnect by themselves but keep their old tgmcp until they restart.\n\nmacOS will ask once whether tgmcp and Telegram MCP may use the \"telegram-mcp\" Keychain item: choose Always Allow."
+        alert.addButton(withTitle: "Update")
+        alert.addButton(withTitle: "Not now")
+        alert.addButton(withTitle: "Release notes")
+        NSApp.activate(ignoringOtherApps: true)
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            let (code, obj) = await post("/ui/update/install", ["version": latest.version])
+            let ok = code == 202
+            show((obj?["message"] as? String) ?? (ok ? "Updating to tgmcp \(latest.version)\u{2026}" : "Not updated."), ok: ok)
+            await poll()
+        case .alertThirdButtonReturn:
+            if let url = URL(string: latest.notesUrl), url.host == "github.com" { NSWorkspace.shared.open(url) }
+        default:
+            break
+        }
+    }
+
     func restartDaemon() {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
@@ -731,6 +870,13 @@ final class NotificationHandler: NSObject, UNUserNotificationCenterDelegate {
                                 withCompletionHandler done: @escaping () -> Void) {
         let id = response.notification.request.content.userInfo["approvalId"] as? String
         let action = response.actionIdentifier
+        if response.notification.request.content.userInfo["update"] != nil {
+            Task { @MainActor in
+                await self.store?.confirmUpdate()
+                done()
+            }
+            return
+        }
         Task { @MainActor in
             if let id, action == "APPROVE" { await self.store?.decide(id, approve: true, remember: "requireApproval") }
             if let id, action == "ALWAYS" { await self.store?.decide(id, approve: true, remember: "autoSend") }
@@ -1613,6 +1759,8 @@ struct PanelView: View {
                 header
                 tabs
                 if page == .contacts { contactTools }
+                if let text = store.state?.update?.banner { updateBanner(text) }
+                if let text = store.versionMismatch { Banner(icon: "triangle-alert", tone: .warn, text: text) }
                 if let flash = store.flash { flashBanner(flash) }
             }
             .padding(.horizontal, 18).padding(.top, 18).padding(.bottom, 12)
@@ -1814,9 +1962,24 @@ struct PanelView: View {
             .transition(.opacity)
     }
 
+    /// A newer tgmcp, or the update running: Update… asks first, then the daemon and this app restart.
+    private func updateBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Banner(icon: "megaphone", tone: .info, text: text)
+            if let u = store.state?.update, u.latest != nil, !u.running {
+                FooterButton(icon: "external-link", title: "Update\u{2026}", help: "Install it: the daemon and this app restart on the new version") {
+                    Task { await store.confirmUpdate() }
+                }
+            }
+        }
+    }
+
     private var footer: some View {
         HStack(spacing: 8) {
             FooterButton(icon: "rotate-cw", title: "Restart", help: "Restart the daemon (launchd starts it again)") { store.restartDaemon() }
+            FooterButton(icon: "search", title: "Updates", help: "tgmcp \(Store.appVersion): check for a newer release") {
+                Task { await store.checkForUpdates() }
+            }
             Text("Esc closes \u{00B7} \u{2318}1\u{2013}3 tabs \u{00B7} \u{2318}F find")
                 .font(.system(size: 10)).foregroundStyle(p.fg3).lineLimit(1).minimumScaleFactor(0.8)
             Spacer(minLength: 4)

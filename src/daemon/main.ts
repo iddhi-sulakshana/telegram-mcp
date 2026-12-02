@@ -17,6 +17,10 @@ import { openSessionStorage } from './session-store'
 import { Service, describeMessage } from './service'
 import { SessionHub, type HubOptions } from './sessions'
 import { MtcuteTelegram, type TelegramPort } from './telegram'
+import { cleanBackupsAtStart, DaemonUpdates, spawnUpdater } from './updates'
+import { isCompiled, VERSION } from '../shared/runtime'
+import { UpdateChecker } from '../update/checker'
+import type { GitHubDeps } from '../update/github'
 
 /** How old an incoming /page or keyword can be and still page. */
 export const PAGE_MAX_AGE_MS = 2 * 60_000
@@ -34,6 +38,14 @@ export interface DaemonOptions {
   pageBotToken?: string | null
   pageBotFetch?: (url: string, init?: RequestInit) => Promise<Response>
   pageTickMs?: number
+  /** Tests: a fake GitHub, a release build or not, and what starting the updater and stopping for it do. */
+  update?: {
+    github?: GitHubDeps
+    releaseBuild?: boolean
+    spawnUpdate?: (version: string) => void
+    /** What POST /admin/update/stop does. runDaemon stops cleanly and exits 75; by default only a log line. */
+    onStopForUpdate?: () => void
+  }
 }
 
 export async function createDaemon(o: DaemonOptions) {
@@ -121,6 +133,25 @@ export async function createDaemon(o: DaemonOptions) {
     pauses,
   })
 
+  const releaseBuild = o.update?.releaseBuild ?? isCompiled()
+  // The update of the version before this one left the old exes beside the new ones (Windows can't
+  // delete a running exe). This version runs now, so they can go.
+  if (isCompiled()) cleanBackupsAtStart(o.paths.home, process.execPath)
+  const checker = new UpdateChecker({
+    home: o.paths.home,
+    version: VERSION,
+    releaseBuild,
+    enabled: () => store.get().updates.check !== false,
+    github: o.update?.github,
+    log,
+  })
+  const updates = new DaemonUpdates({
+    home: o.paths.home,
+    checker,
+    spawnUpdate: o.update?.spawnUpdate ?? spawnUpdater(o.paths.home, log),
+    log,
+  })
+
   // Bind first: if another daemon already owns the port, fail before touching the Telegram session.
   const server = startServer({
     port: o.port,
@@ -134,8 +165,11 @@ export async function createDaemon(o: DaemonOptions) {
     avatars: new AvatarCache({ dir: o.paths.avatars, fetch: chatId => tg.profilePhoto(chatId), log }),
     log,
     startedAt,
+    updates,
+    onStopForUpdate: o.update?.onStopForUpdate ?? (() => log('asked to stop for an update, but this daemon was not started by runDaemon: staying up')),
   })
   port = server.port ?? o.port
+  checker.start()
   store.watch()
 
   tg.onMessage(msg => {
@@ -224,6 +258,7 @@ export async function createDaemon(o: DaemonOptions) {
     pager,
     service,
     async stop() {
+      checker.stop()
       clearInterval(timer)
       clearInterval(pageTimer)
       away.stop()
@@ -241,7 +276,14 @@ export async function runDaemon(): Promise<void> {
   const log = makeLogger(paths)
   let daemon: Awaited<ReturnType<typeof createDaemon>>
   try {
-    daemon = await createDaemon({ paths, port: getPort(), log })
+    daemon = await createDaemon({
+      paths,
+      port: getPort(),
+      log,
+      // The updater swapped the files: exit with 75 ("start me again") so launchd, systemd or the tray
+      // starts the new version. A daemon run by hand in a terminal stays stopped, and the updater says so.
+      update: { onStopForUpdate: () => void shutdown('update', 75) },
+    })
   } catch (e) {
     log(`daemon failed to start: ${e instanceof Error ? e.message : e}`)
     process.exit(1)
@@ -249,13 +291,13 @@ export async function runDaemon(): Promise<void> {
   log(`daemon up on 127.0.0.1:${daemon.port} (pid ${process.pid}), home ${paths.home}`)
 
   let stopping = false
-  const shutdown = async (signal: string) => {
+  async function shutdown(signal: string, code = 0) {
     if (stopping) return
     stopping = true
     log(`${signal}: shutting down`)
     // Closing the client cleanly saves the update state, so the next start catches up without duplicates.
     await Promise.race([daemon.stop(), new Promise(r => setTimeout(r, 8_000))])
-    process.exit(0)
+    process.exit(code)
   }
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
   process.on('SIGINT', () => void shutdown('SIGINT'))

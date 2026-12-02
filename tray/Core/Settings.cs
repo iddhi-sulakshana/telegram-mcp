@@ -8,7 +8,8 @@ namespace TelegramMCPTray.Core;
 /// (--home, --port, --secret-store) win, because the Run key that starts the app at login can't set
 /// environment variables.
 /// </summary>
-public sealed record Settings(string Home, int Port, bool FileSecrets, string DefaultHome)
+/// <param name="KeepDaemon">Start the daemon when none answers (on unless --no-keep-daemon or TELEGRAM_MCP_KEEP_DAEMON=off).</param>
+public sealed record Settings(string Home, int Port, bool FileSecrets, string DefaultHome, bool KeepDaemon = true)
 {
     public const int DefaultPort = 47823;
 
@@ -27,7 +28,8 @@ public sealed record Settings(string Home, int Port, bool FileSecrets, string De
         var port = int.TryParse(Arg("--port") ?? env("TELEGRAM_MCP_PORT"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var p)
                    && p is > 0 and < 65536 ? p : DefaultPort;
         var store = (Arg("--secret-store") ?? env("TELEGRAM_MCP_SECRET_STORE") ?? "").Trim();
-        return new Settings(Resolve(home), port, store.Equals("file", StringComparison.OrdinalIgnoreCase), defaultHome);
+        var keep = !args.Contains("--no-keep-daemon") && !string.Equals((env("TELEGRAM_MCP_KEEP_DAEMON") ?? "").Trim(), "off", StringComparison.OrdinalIgnoreCase);
+        return new Settings(Resolve(home), port, store.Equals("file", StringComparison.OrdinalIgnoreCase), defaultHome, keep);
     }
 
     /// <summary>Like Node's path.resolve: absolute, separators normalized, no trailing separator.</summary>
@@ -56,6 +58,7 @@ public sealed record Settings(string Home, int Port, bool FileSecrets, string De
         List<string> args = ["--home", Home];
         if (Port != DefaultPort) args.AddRange(["--port", Port.ToString(CultureInfo.InvariantCulture)]);
         if (FileSecrets) args.AddRange(["--secret-store", "file"]);
+        if (!KeepDaemon) args.Add("--no-keep-daemon");
         return args;
     }
 }
