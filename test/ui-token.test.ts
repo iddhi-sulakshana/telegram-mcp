@@ -22,6 +22,7 @@ const UI_ROUTES: { method: 'GET' | 'POST'; path: string; body?: unknown }[] = [
   { method: 'POST', path: '/ui/footer', body: { enabled: false } },
   { method: 'POST', path: '/ui/away', body: { enabled: false } },
   { method: 'POST', path: '/admin/reconnect' },
+  { method: 'GET', path: '/ui/update' },
   { method: 'POST', path: '/ui/update/check' },
   { method: 'POST', path: '/ui/update/install', body: { version: '9.9.9' } },
   { method: 'POST', path: '/ui/update/seen', body: { version: '9.9.9' } },

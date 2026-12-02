@@ -78,9 +78,8 @@ public sealed class UpdatesVM : Observable
             Announce?.Invoke(latest);
             _ = _api.MarkUpdateSeenAsync(latest.Version);
         }
-        if (UpdateNotices.ResultText(_update) is { } result && _update!.Progress is { } p)
+        if (UpdateNotices.ResultText(_update) is { } result && UpdateNotices.ResultKey(_update) is { } key)
         {
-            var key = $"{p.From}>{p.To}:{p.Phase}";
             if (_resultShown != key)
             {
                 _resultShown = key;
@@ -95,10 +94,10 @@ public sealed class UpdatesVM : Observable
         _busy = true;
         try
         {
+            var asked = DateTimeOffset.UtcNow;
             var u = await _api.CheckUpdateAsync();
             if (u is null) Say?.Invoke("Couldn't ask the daemon to check for updates.", false);
-            else if (u.Latest is { } l) Say?.Invoke($"tgmcp {l.Version} is out.", true);
-            else Say?.Invoke($"tgmcp {u.Current} is the latest.", true);
+            else Say?.Invoke(UpdateNotices.CheckResultText(u, asked), true);
             if (u is not null)
             {
                 _update = u;

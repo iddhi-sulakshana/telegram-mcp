@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
 import { closeSync, openSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { TRAY_EXE } from '../shared/release-targets'
 import { selfCommand } from '../shared/runtime'
+import { cleanOldBackups } from '../update/swap'
 import type { UpdateChecker, UpdateView } from '../update/checker'
 import { lockHeld, readProgress, type UpdateProgress } from '../update/state'
 
@@ -103,4 +105,14 @@ export function spawnUpdater(home: string, log: (msg: string) => void): (version
       closeSync(out)
     }
   }
+}
+
+/**
+ * At start, the update before this version left the old exes beside the new ones (Windows can't delete
+ * a running exe). They go now, unless an update still runs: that one names them as the way back until
+ * it has seen the daemon and the app come back.
+ */
+export function cleanBackupsAtStart(home: string, execPath: string, platform: NodeJS.Platform = process.platform): void {
+  if (lockHeld(home)) return
+  cleanOldBackups([execPath, join(dirname(execPath), TRAY_EXE)], platform)
 }

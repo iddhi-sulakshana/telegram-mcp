@@ -80,4 +80,25 @@ public class UpdatesTests
         Assert.Equal("done", s.Update.Progress!.Phase);
         Assert.Equal("tray", s.App!.Kind);
     }
+
+    [Fact]
+    public void A_retried_update_that_fails_the_same_way_is_told_again()
+    {
+        var first = new UiUpdateProgress("1.3.0", "1.4.0", "failed", "The update stopped.", false, "2026-12-02T08:00:00.000Z");
+        var retry = first with { StartedAt = "2026-12-02T08:05:00.000Z" };
+        Assert.NotEqual(UpdateNotices.ResultKey(Update(progress: first)), UpdateNotices.ResultKey(Update(progress: retry)));
+        Assert.Equal(UpdateNotices.ResultKey(Update(progress: first)), UpdateNotices.ResultKey(Update(progress: first)));
+        Assert.Null(UpdateNotices.ResultKey(Update(progress: first with { Shown = true })));
+    }
+
+    [Fact]
+    public void A_check_that_could_not_reach_GitHub_does_not_say_latest()
+    {
+        var asked = new DateTimeOffset(2026, 12, 2, 8, 0, 0, TimeSpan.Zero);
+        Assert.Equal("tgmcp 1.4.0 is out.", UpdateNotices.CheckResultText(Update(Release) with { CheckedAt = "2026-12-02T08:00:01.000Z" }, asked));
+        Assert.Equal("tgmcp 1.3.0 is the latest.", UpdateNotices.CheckResultText(Update() with { CheckedAt = "2026-12-02T08:00:01.000Z" }, asked));
+        // The check failed: the last good check is older than the ask.
+        Assert.Equal("Couldn't reach GitHub just now. No newer release is known.", UpdateNotices.CheckResultText(Update() with { CheckedAt = "2026-12-01T20:00:00.000Z" }, asked));
+        Assert.Equal("Couldn't reach GitHub just now. No newer release is known.", UpdateNotices.CheckResultText(Update() with { CheckedAt = null }, asked));
+    }
 }

@@ -23,7 +23,7 @@ const STOP_TIMEOUT_MS = 5000
 const UNCHANGED = 'Nothing was changed.'
 const WORK_PREFIX = '.tgmcp-update-'
 const UNREACHABLE =
-  "A daemon is running, but this tgmcp can't reach it with its settings, so it couldn't restart it on the new version. " +
+  "A daemon is running, but this tgmcp can't reach it with its settings (or it didn't answer in time), so it can't restart it on the new version. " +
   'Run the update with the same TELEGRAM_MCP_HOME, TELEGRAM_MCP_PORT and TELEGRAM_MCP_SECRET_STORE as the daemon, or use Update in the menu bar or tray app. ' +
   UNCHANGED
 
@@ -70,14 +70,17 @@ function parseStatus(body: unknown): DaemonStatus {
  * The daemon on `port`, through the two tokens. Both are read before the swap: after it the running
  * tgmcp is a renamed file, and macOS may not hand Keychain items to it.
  */
-export function daemonLink(port: number, token: string | null, uiToken: string | null): DaemonLink {
+/** A fetch that gave up waiting, as opposed to one nothing answered (a refused connection). */
+const timedOut = (e: unknown) => e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')
+
+export function daemonLink(port: number, token: string | null, uiToken: string | null, timeoutMs = STATUS_TIMEOUT_MS): DaemonLink {
   const base = `http://127.0.0.1:${port}`
   const status = async (): Promise<DaemonStatus | null> => {
     if (!token) return null
     try {
       const res = await fetch(`${base}/status`, {
         headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       })
       if (!res.ok) {
         await res.body?.cancel()
@@ -92,12 +95,21 @@ export function daemonLink(port: number, token: string | null, uiToken: string |
     async probe() {
       try {
         // Any answer at all means the port is taken: by a daemon this tgmcp may not be able to talk to.
-        const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) })
+        const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(timeoutMs) })
         await res.body?.cancel()
-      } catch {
-        return 'down'
+      } catch (e) {
+        // A daemon too busy to answer in time is still there: only a refused connection means none.
+        return timedOut(e) ? 'unreachable' : 'down'
       }
-      return uiToken && (await status()) !== null ? 'up' : 'unreachable'
+      if (!uiToken || (await status()) === null) return 'unreachable'
+      // The ui-token is what the stop needs: check it now, before anything changes, not after the swap.
+      try {
+        const res = await fetch(`${base}/ui/update`, { headers: { authorization: `Bearer ${uiToken}` }, signal: AbortSignal.timeout(timeoutMs) })
+        await res.body?.cancel()
+        return res.ok ? 'up' : 'unreachable'
+      } catch {
+        return 'unreachable'
+      }
     },
     status,
     async stopForUpdate() {
@@ -131,7 +143,10 @@ export interface InstallDeps {
   /** The menu bar or tray app updated along with tgmcp, and whether it was running. */
   app: InstalledApp | null
   daemon: DaemonLink
-  restartApp(app: InstalledApp): void
+  /** Restarts it on its new files; a rejected promise or a throw means it couldn't be. */
+  restartApp(app: InstalledApp): void | Promise<void>
+  /** Whether the app runs now, asked right before the swap (it may have been opened during the download). app.running when absent. */
+  appRunning?(app: InstalledApp): boolean
   writable(dir: string): boolean
   now(): number
   sleep(ms: number): Promise<void>
@@ -158,6 +173,10 @@ export async function defaultInstallDeps(): Promise<InstallDeps> {
     app: findInstalledApp(execPath, platform),
     daemon: daemonLink(getPort(), token, uiToken),
     restartApp,
+    appRunning: app => {
+      const now = findInstalledApp(execPath, platform)
+      return now?.path === app.path && now.running
+    },
     writable(dir) {
       try {
         accessSync(dir, constants.W_OK)
@@ -365,6 +384,7 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
   // or wait for. One this tgmcp can't stop would keep running the old version, so that is refused here.
   const reach = await deps.daemon.probe()
   if (reach === 'unreachable') return r.end(false, UNREACHABLE)
+  const appRunning = deps.app ? (deps.appRunning?.(deps.app) ?? deps.app.running) : false
   try {
     swapAll(items)
   } catch (e) {
@@ -374,7 +394,7 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
   }
   work.installed = { version: v, backups: items.map(i => i.backup).filter(exists) }
 
-  return restartAndWait(o, r, v, reach === 'up', work.installed.backups)
+  return restartAndWait(o, r, v, reach === 'up', appRunning, work.installed.backups)
 }
 
 /**
@@ -382,9 +402,9 @@ async function update(o: RunOptions, r: Reporter, work: Work): Promise<UpdateRes
  * how it went. The app is seen through the daemon, which keeps the version each app last reported:
  * with no daemon, or an app that couldn't be restarted, there is no app to wait for.
  */
-async function restartAndWait(o: RunOptions, r: Reporter, v: string, daemonWasUp: boolean, backups: string[]): Promise<UpdateResult> {
+async function restartAndWait(o: RunOptions, r: Reporter, v: string, daemonWasUp: boolean, appWasRunning: boolean, backups: string[]): Promise<UpdateResult> {
   const { deps } = o
-  const app = deps.app?.running ? deps.app : null
+  const app = appWasRunning ? deps.app : null
   const kept = `The old version is kept as ${backups.join(' and ')}.`
   const who = (withApp: boolean) => [daemonWasUp ? 'the daemon' : null, app && withApp ? `the ${appName(app)}` : null].filter(Boolean).join(' and ')
 
@@ -395,7 +415,7 @@ async function restartAndWait(o: RunOptions, r: Reporter, v: string, daemonWasUp
   let appRestarted = false
   if (app) {
     try {
-      deps.restartApp(app)
+      await deps.restartApp(app)
       appRestarted = true
     } catch (e) {
       o.out(`Couldn't restart the ${appName(app)}: ${sentence(why(e))}`)

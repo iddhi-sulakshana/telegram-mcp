@@ -29,11 +29,16 @@ function launchctl(...args: string[]): { ok: boolean; out: string } {
   return { ok: r.status === 0, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() || (r.error?.message ?? '') }
 }
 
-/** The program the menu bar's launchd plist runs, or null when there is no plist or it can't be read. */
+/**
+ * The program the menu bar's launchd plist runs, or null when there is no plist. A plist that is
+ * there but can't be read is an error: taking it for "no app" would update tgmcp without the app.
+ */
 function plistProgram(plist: string): string | null {
   if (!existsSync(plist)) return null
   const r = spawnSync(PLUTIL, ['-extract', 'ProgramArguments.0', 'raw', '-o', '-', plist], { encoding: 'utf8', timeout: 20_000 })
-  return r.status === 0 ? r.stdout.trim() : null
+  if (r.status === 0) return r.stdout.trim()
+  const why = r.error?.message ?? (r.stderr || r.stdout || '').trim().split('\n')[0]
+  throw new Error(`Couldn't read where the menu bar app is (${plist})${why ? `: ${why}` : ''}. Run \`tgmcp menubar\` to set it up again.`)
 }
 
 /** Whether `launchctl print` shows the job with a live process, not just loaded (an app quit by hand stays loaded). */
@@ -144,7 +149,7 @@ export function findInstalledApp(execPath: string, platform: NodeJS.Platform = p
  *   place) is started with the arguments its Run value holds. The Run value itself is left alone:
  *   the tray wrote it, from the settings it was started with.
  */
-export function restartApp(app: InstalledApp): void {
+export async function restartApp(app: InstalledApp): Promise<void> {
   if (app.kind === 'menubar') {
     const r = launchctl('kickstart', '-k', menubarJob())
     if (!r.ok) throw new Error(`launchctl kickstart failed${r.out ? `: ${r.out}` : ''}`)
@@ -155,7 +160,10 @@ export function restartApp(app: InstalledApp): void {
   // Any copy of the tray can ask the running one to quit; it waits up to 5 s for it to go.
   spawnSync(app.path, ['--quit'], { stdio: 'ignore', timeout: 15_000, windowsHide: true })
   const child = spawn(app.path, args, { detached: true, stdio: 'ignore' })
-  // A tray that fails to start shows up as one that didn't come back.
-  child.on('error', () => {})
+  // Started, or not: a launch error is reported now, not taken for a restart that worked.
+  await new Promise<void>((resolve, reject) => {
+    child.once('spawn', resolve)
+    child.once('error', reject)
+  })
   child.unref()
 }

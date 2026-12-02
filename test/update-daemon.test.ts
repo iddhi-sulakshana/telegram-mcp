@@ -9,6 +9,8 @@ import { archiveName, TARGETS } from '../src/shared/release-targets'
 import { VERSION } from '../src/shared/runtime'
 import type { GitHubDeps } from '../src/update/github'
 import { writeProgress, type UpdateProgress } from '../src/update/state'
+import { cleanBackupsAtStart } from '../src/daemon/updates'
+import { existsSync, rmSync } from 'node:fs'
 import { FakeTelegram, LEO } from './fake-telegram'
 
 const NEW = '9.9.9'
@@ -72,6 +74,12 @@ describe('the daemon and updates', () => {
     await req('GET', '/ui/state', undefined, { 'x-tgmcp-app': 'tray/latest' })
     const body = (await (await req('GET', '/ui/state')).json()) as { app: { kind: string; version: string } | null }
     expect(body.app).toMatchObject({ kind: 'tray', version: '1.2.9' })
+  })
+
+  test('GET /ui/update is the update view, and changes nothing', async () => {
+    const res = await req('GET', '/ui/update')
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { current: string }).current).toBe(VERSION)
   })
 
   test('/status carries the update view and the app version, for tgmcp status and the updater', async () => {
@@ -159,5 +167,20 @@ describe('the daemon and updates', () => {
     } finally {
       session.close()
     }
+  })
+})
+
+describe('Windows backups at start', () => {
+  test('kept while an update holds the lock, removed otherwise', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tgmcp-old-'))
+    const exe = join(dir, 'tgmcp.exe')
+    for (const f of ['tgmcp.exe.old', 'TelegramMCPTray.exe.old']) writeFileSync(join(dir, f), 'old')
+    writeFileSync(join(dir, 'update.lock'), `${process.pid}\n`)
+    cleanBackupsAtStart(dir, exe, 'win32')
+    expect(existsSync(join(dir, 'tgmcp.exe.old'))).toBe(true)
+    rmSync(join(dir, 'update.lock'))
+    cleanBackupsAtStart(dir, exe, 'win32')
+    expect(existsSync(join(dir, 'tgmcp.exe.old'))).toBe(false)
+    expect(existsSync(join(dir, 'TelegramMCPTray.exe.old'))).toBe(false)
   })
 })

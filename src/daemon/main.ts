@@ -1,4 +1,4 @@
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { firstName } from '../shared/away'
 import { ConfigStore, deskOf, isListed } from '../shared/config'
 import { ensureHome, makeLogger } from '../shared/files'
@@ -17,12 +17,10 @@ import { openSessionStorage } from './session-store'
 import { Service, describeMessage } from './service'
 import { SessionHub, type HubOptions } from './sessions'
 import { MtcuteTelegram, type TelegramPort } from './telegram'
-import { DaemonUpdates, spawnUpdater } from './updates'
-import { TRAY_EXE } from '../shared/release-targets'
+import { cleanBackupsAtStart, DaemonUpdates, spawnUpdater } from './updates'
 import { isCompiled, VERSION } from '../shared/runtime'
 import { UpdateChecker } from '../update/checker'
 import type { GitHubDeps } from '../update/github'
-import { cleanOldBackups } from '../update/swap'
 
 /** How old an incoming /page or keyword can be and still page. */
 export const PAGE_MAX_AGE_MS = 2 * 60_000
@@ -138,7 +136,7 @@ export async function createDaemon(o: DaemonOptions) {
   const releaseBuild = o.update?.releaseBuild ?? isCompiled()
   // The update of the version before this one left the old exes beside the new ones (Windows can't
   // delete a running exe). This version runs now, so they can go.
-  if (isCompiled()) cleanOldBackups([process.execPath, join(dirname(process.execPath), TRAY_EXE)])
+  if (isCompiled()) cleanBackupsAtStart(o.paths.home, process.execPath)
   const checker = new UpdateChecker({
     home: o.paths.home,
     version: VERSION,

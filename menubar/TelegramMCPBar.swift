@@ -177,6 +177,8 @@ struct UiUpdateProgress: Decodable, Equatable {
     let phase: String
     let message: String
     let shown: Bool
+    /// When that update started: two attempts that end the same way are still two.
+    let startedAt: String?
     var finished: Bool { phase == "done" || phase == "failed" }
 }
 
@@ -763,7 +765,7 @@ final class Store: ObservableObject {
             Task { _ = await self.post("/ui/update/seen", ["version": l.version]) }
         }
         if let p = u.progress, p.finished, !p.shown {
-            let key = "\(p.from)>\(p.to):\(p.phase)"
+            let key = "\(p.startedAt ?? "")|\(p.from)>\(p.to):\(p.phase)"
             if resultShown != key {
                 resultShown = key
                 let content = UNMutableNotificationContent()
@@ -787,13 +789,19 @@ final class Store: ObservableObject {
 
     /// Check for updates now: the daemon asks GitHub.
     func checkForUpdates() async {
+        let asked = Date()
         let (code, obj) = await post("/ui/update/check", [:], timeout: 30)
         guard code == 200, let obj, let data = try? JSONSerialization.data(withJSONObject: obj),
               let u = try? JSONDecoder().decode(UiUpdate.self, from: data) else {
             show("Couldn't ask the daemon to check for updates.", ok: false)
             return
         }
-        show(u.latest.map { "tgmcp \($0.version) is out." } ?? "tgmcp \(u.current) is the latest.")
+        // The daemon answers with what it knows even when GitHub can't be reached: its check time says whether this check got through.
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let checkedNow = u.checkedAt.flatMap { iso.date(from: $0) }.map { $0 >= asked.addingTimeInterval(-1) } ?? false
+        show(u.latest.map { "tgmcp \($0.version) is out." }
+            ?? (checkedNow ? "tgmcp \(u.current) is the latest." : "Couldn't reach GitHub just now. No newer release is known."))
         await poll()
     }
 

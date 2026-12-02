@@ -141,6 +141,10 @@ function stubDaemon(o: { comesBack: boolean; afterMs: number; app: InstalledApp 
         if (auth !== `Bearer ${BRIDGE_TOKEN}`) return new Response('unauthorized\n', { status: 401 })
         return Response.json({ pid: 1, update: { current: state.version }, app: state.app })
       }
+      if (url.pathname === '/ui/update' && req.method === 'GET') {
+        if (auth !== `Bearer ${UI_TOKEN}`) return new Response('forbidden\n', { status: 403 })
+        return Response.json({ current: state.version })
+      }
       if (url.pathname === '/admin/update/stop' && req.method === 'POST') {
         if (auth !== `Bearer ${UI_TOKEN}`) return new Response('forbidden\n', { status: 403 })
         state.stops++
@@ -345,7 +349,8 @@ describe('runUpdate', () => {
 
   test('a daemon that refuses to stop is reported as still running the old version', async () => {
     const s = setup()
-    s.deps.daemon = daemonLink(s.daemon.port, BRIDGE_TOKEN, 'another ui-token')
+    // Its tokens work (a wrong ui-token is refused before the swap); it just won't stop, say an error on its side.
+    s.deps.daemon = { ...s.daemon.link, stopForUpdate: async () => false }
     const r = await run(s)
 
     const restart = onWindows
@@ -364,6 +369,7 @@ describe('runUpdate', () => {
     ['refuses our token', BRIDGE_TOKEN.toUpperCase(), UI_TOKEN],
     ['gets no token', null, UI_TOKEN],
     ['gets no ui-token', BRIDGE_TOKEN, null],
+    ['refuses our ui-token', BRIDGE_TOKEN, 'not-the-ui-token'],
   ])('refuses before the swap when the daemon answers but %s', async (_what, token, uiToken) => {
     const s = setup()
     s.deps.daemon = daemonLink(s.daemon.port, token, uiToken)
@@ -392,6 +398,39 @@ describe('runUpdate', () => {
     expect(r.message).toContain("can't reach it with its settings")
     expect(s.calls).toContain(`${DOWNLOAD}/${ARCHIVE}`)
     untouched()
+  })
+
+  test('a daemon that answers /health too slowly is not taken for none', async () => {
+    const slow = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Promise<Response>(() => {}) })
+    servers.push(slow)
+    expect(await daemonLink(slow.port!, BRIDGE_TOKEN, UI_TOKEN, 200).probe()).toBe('unreachable')
+    const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') })
+    const port = closed.port!
+    closed.stop(true)
+    expect(await daemonLink(port, BRIDGE_TOKEN, UI_TOKEN, 200).probe()).toBe('down')
+  })
+
+  test('an app opened during the download is restarted and waited for', async () => {
+    const s = setup({ appRunning: false, deps: { appRunning: () => true } })
+    const r = await run(s)
+
+    expect(r).toMatchObject({ ok: true, message: `Updated to tgmcp ${NEW}.` })
+    expect(s.restarts).toEqual([s.deps.app!.path])
+  })
+
+  test('an app that fails to launch, with no daemon running, is reported at once', async () => {
+    const s = setup()
+    const closed = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') })
+    const port = closed.port!
+    closed.stop(true)
+    s.deps.daemon = daemonLink(port, BRIDGE_TOKEN, UI_TOKEN)
+    s.deps.restartApp = async () => {
+      throw new Error('spawn ENOENT')
+    }
+    const r = await run(s)
+
+    expect(r.ok).toBe(false)
+    expect(r.message).toContain("didn't come back")
   })
 
   test('refuses a source build', async () => {
@@ -518,6 +557,15 @@ describe('platform helpers', () => {
 })
 
 describe('findInstalledApp', () => {
+  test('an existing menu bar plist that cannot be read is an error, not "no app"', () => {
+    const base = mkdtempSync(join(tmpdir(), 'tgmcp-plist-'))
+    const plist = join(base, 'menubar.plist')
+    writeFileSync(plist, 'not a plist at all')
+    expect(() => findInstalledApp(join(base, 'tgmcp'), 'darwin', plist)).toThrow(/menu bar app/)
+    // No plist at all is still "no app".
+    expect(findInstalledApp(join(base, 'tgmcp'), 'darwin', join(base, 'none.plist'))).toBeNull()
+  })
+
   test('the tray next to tgmcp.exe on Windows', () => {
     const tgmcp = join(bin, 'tgmcp.exe')
     expect(findInstalledApp(tgmcp, 'win32')).toBeNull()

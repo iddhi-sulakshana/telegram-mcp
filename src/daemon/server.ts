@@ -150,6 +150,8 @@ export function startServer(o: ServerOptions) {
         o.service.touchUi(features)
         return Response.json({ ...o.service.uiState({ create: features.includes('create') }), update: o.updates.view(), app: o.updates.app() })
       }
+      // The view without a check: the updater makes sure its ui-token works before it changes anything.
+      if (url.pathname === '/ui/update' && req.method === 'GET') return Response.json(o.updates.view())
       if (url.pathname === '/ui/update/check' && req.method === 'POST') {
         return o.updates.check().then(view => Response.json(view))
       }
