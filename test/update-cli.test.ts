@@ -7,7 +7,7 @@ import { VERSION } from '../src/shared/runtime'
 import { updateCommand, updateStatusLines, type UpdateIO } from '../src/update/cli'
 import type { GitHubDeps } from '../src/update/github'
 import type { InstallDeps } from '../src/update/install'
-import { readProgress } from '../src/update/state'
+import { readProgress, writeProgress } from '../src/update/state'
 
 const NEW = '9.9.9'
 
@@ -176,6 +176,24 @@ describe('tgmcp update', () => {
     expect(p?.phase).toBe('failed')
     expect(p?.message).toContain('network is unreachable')
     expect(p?.to).toBe(NEW)
+  })
+
+  test('a second update that fails early leaves the running update\'s progress alone', async () => {
+    const d = deps({
+      gh: {
+        userAgent: 'tgmcp/test',
+        fetcher: async () => {
+          throw new Error('network is unreachable')
+        },
+      },
+    })
+    const running = { from: VERSION, to: NEW, phase: 'downloading' as const, message: 'Downloading…', startedAt: new Date().toISOString(), finishedAt: null, shown: false }
+    writeProgress(d.home, running)
+    // The first update holds the lock: this process is alive, so it counts.
+    writeFileSync(join(d.home, 'update.lock'), `${process.pid}\n`)
+    const t = io({ isTTY: false, deps: d })
+    expect(await updateCommand(['--yes', '--from-daemon', '--version', NEW], t)).toBe(1)
+    expect(readProgress(d.home)).toEqual(running)
   })
 
   test('started by the daemon, secrets that cannot be read are recorded too', async () => {

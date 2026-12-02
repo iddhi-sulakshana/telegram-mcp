@@ -3,7 +3,7 @@ import { isCompiled, VERSION } from '../shared/runtime'
 import { fetchLatest } from './github'
 import { defaultInstallDeps, runUpdate, type InstallDeps } from './install'
 import { isNewer, parseVersion, pickAssets, type ReleaseInfo } from './release'
-import { writeProgress } from './state'
+import { lockHeld, writeProgress } from './state'
 
 export interface UpdateIO {
   /** Whether there is a person at a terminal to ask. */
@@ -66,7 +66,8 @@ export async function updateCommand(args: string[], io: UpdateIO): Promise<numbe
   // too: otherwise the app said "Updating…" and nothing more ever happens.
   const fail = (message: string, home: string): number => {
     io.out(message)
-    if (fromDaemon) {
+    // While another update holds the lock, update.json is that update's: a second click must not overwrite it.
+    if (fromDaemon && !lockHeld(home)) {
       const now = new Date().toISOString()
       try {
         writeProgress(home, { from: VERSION, to: wanted ?? '', phase: 'failed', message, startedAt: now, finishedAt: now, shown: false })
