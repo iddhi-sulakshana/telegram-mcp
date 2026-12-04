@@ -3,8 +3,9 @@
 Each release's section here becomes its "What's new" on GitHub. Add the next one as
 `## <version>` before tagging (see [Releasing](README.md#releasing)).
 
-## Unreleased
+## 1.3.1
 
+- **Updating from 1.3.0**: this is the first release 1.3.0 installs by itself. Click **Update…** in the menu bar or tray app, or run `tgmcp update`; it installs `tgmcp` and the app together and restarts both. An app that wasn't running when the update started stays closed: start it with `tgmcp menubar`.
 - **A page shows its window again on macOS**: in the 1.3.0 menu bar app a page rang with nothing on screen, so there was no Ack: the alarm window had no height. It is now measured by SwiftUI itself and is never shorter than the bell and the first page. Its greyed-out window buttons are gone, and a window that grows with more pages moves up rather than past the bottom of the screen.
 - **The menu bar panel stays under the menu bar**: in 1.3.0 the panel's window kept the height it opened with, so after a search, a collapsed contact or a switch to a shorter tab the panel floated mid-screen inside a square, see-through frame (and a taller one was cut off). The panel now sizes its window itself, with the top edge under the menu bar. Both bugs came from building the app with the macOS 15 SDK: on macOS 26 such an app keeps SwiftUI's older behaviour. Releases are now built with Xcode 26 (GitHub's `macos-26` runner), and the build refuses an older SDK.
 - **A draft that's cut off always offers Show all**: whether an approval card's 4 lines lose text was guessed from the length (55 characters a line), so a draft of wide letters, emoji or Chinese/Japanese text could end in "…" with no way to read the rest before approving it. The card now measures it.
