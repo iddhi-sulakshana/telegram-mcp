@@ -3,6 +3,10 @@
 Each release's section here becomes its "What's new" on GitHub. Add the next one as
 `## <version>` before tagging (see [Releasing](README.md#releasing)).
 
+## Unreleased
+
+- **`telegram_read_messages` pages back through the whole chat**: `beforeId` only ever reached the newest `limit` messages: a page before them came back short, then empty, so older history couldn't be read (a chat going back to July 2025 stopped at September 2026). Each page now starts at `beforeId`, in forum topics too.
+
 ## 1.3.1
 
 - **Updating from 1.3.0**: this is the first release 1.3.0 installs by itself. Click **Update…** in the menu bar or tray app, or run `tgmcp update`; it installs `tgmcp` and the app together and restarts both. An app that wasn't running when the update started stays closed: start it with `tgmcp menubar`.

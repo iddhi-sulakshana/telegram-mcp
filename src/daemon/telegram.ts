@@ -78,6 +78,24 @@ export interface TelegramPort {
 // ---- conversions ----------------------------------------------------------------
 
 /**
+ * mtcute's parameters for a page of a chat's history: the newest `limit` messages, or the `limit`
+ * before `beforeId`. The page starts at `beforeId` (offset_id, which excludes it). A max_id alone
+ * only filters the newest `limit` messages, since the page still starts at the newest (offset_id 0):
+ * paging back came up short, then empty, and older messages could never be read.
+ */
+export function historyParams(opts: { limit: number; beforeId?: number }): NonNullable<Parameters<TelegramClient['getHistory']>[1]> {
+  return opts.beforeId ? { limit: opts.limit, offset: { id: opts.beforeId, date: 0 } } : { limit: opts.limit }
+}
+
+/** The same page of a forum topic, which Telegram reads through messages.search. */
+export function topicHistoryParams(
+  chatId: number,
+  opts: { limit: number; beforeId?: number; topicId: number },
+): Parameters<TelegramClient['searchMessages']>[0] {
+  return { chatId, threadId: opts.topicId, query: '', limit: opts.limit, ...(opts.beforeId ? { offset: opts.beforeId } : {}) }
+}
+
+/**
  * Pairs each reader Telegram reports with their user by id, never by position, so a name can't land
  * on the wrong person. A reader whose user couldn't be looked up shows as their id.
  */
@@ -569,8 +587,8 @@ export class MtcuteTelegram implements TelegramPort {
   async getHistory(chatId: number, opts: { limit: number; beforeId?: number; topicId?: number }): Promise<MessageInfo[]> {
     const c = await this.#ready()
     const list = opts.topicId
-      ? await c.searchMessages({ chatId, threadId: opts.topicId, limit: opts.limit, maxId: opts.beforeId, query: '' })
-      : await c.getHistory(chatId, { limit: opts.limit, maxId: opts.beforeId })
+      ? await c.searchMessages(topicHistoryParams(chatId, { ...opts, topicId: opts.topicId }))
+      : await c.getHistory(chatId, historyParams(opts))
     return [...list].map(messageInfo).reverse()
   }
 
