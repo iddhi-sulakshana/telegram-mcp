@@ -404,6 +404,7 @@ describe('AwayResponder', () => {
       active: true,
       quietMinutes: 30,
       preview: 'Me is out 🔥\n\nF',
+      primary: 'away',
       current: 'away',
       currentUntil: at(4, 9).toISOString(),
       waiting: 0,
@@ -429,6 +430,25 @@ describe('AwayResponder', () => {
     expect(r.summary()).toBe('on, Away now (until 09:00, replies at once)')
     tg.phase = 'logged_out'
     expect(r.ui().preview).toBe('{name} is out 🔥\n\nF')
+  })
+
+  test('ui() names the schedule its fields come from, also while away is off', () => {
+    // Two schedules with the same hours and message, on weekdays and at the weekend: the fields alone
+    // can't say which one the app shows, so it reads primary and sends it back on Save.
+    const same = { from: '18:00', until: '09:00', message: 'out' }
+    config = cfg({
+      away: {
+        enabled: false,
+        schedules: [
+          { id: 'weekday', name: 'Weekday', days: [1, 2, 3, 4, 5], ...same },
+          { id: 'weekend', name: 'Weekend', days: [0, 6], ...same },
+        ],
+      },
+    })
+    clock = at(7, 20).getTime() // Saturday evening
+    expect(make().ui()).toMatchObject({ enabled: false, current: null, primary: 'weekend', from: '18:00' })
+    clock = at(4, 20).getTime() // Wednesday evening
+    expect(make().ui()).toMatchObject({ current: null, primary: 'weekday' })
   })
 })
 

@@ -161,6 +161,9 @@ struct UiAway: Decodable, Equatable {
     let nextChange: String?
     /// The saved message as it goes out: {name} filled in, footer added.
     let preview: String
+    /// The schedule `from`, `until` and `message` come from, by id (the daemon's primarySchedule). Save
+    /// sends it back. Nil from a daemon older than 1.3.1: Save then names none, as before.
+    let primary: String?
 }
 
 /// A release newer than the daemon (UpdateView.latest in src/update/checker.ts).
@@ -406,14 +409,24 @@ final class Store: ObservableObject {
 
     /// Contacts' profile photos by chat id, as the daemon serves them (GET /ui/avatars/:chatId).
     @Published private(set) var avatars: [Int: NSImage] = [:]
-    private var avatarAskedAt: [Int: Date] = [:]
+    /// When each chat's avatar may be asked for again.
+    private var avatarNextAsk: [Int: Date] = [:]
     private var avatarLoading = Set<Int>()
 
+    /// Avatars have their own connections: a contact list's worth of them, which the daemon fetches
+    /// from Telegram one at a time, must never hold up the 2-second poll (it gives up after 4 s).
+    private static let avatarSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: config)
+    }()
+
     /// The chat's photo once it has loaded, else nil (the avatar shows initials). The first time a
-    /// chat's avatar shows, and then at most every 6 hours, it asks the daemon, never on each poll.
+    /// chat's avatar shows it asks the daemon, never on each poll: again after 6 hours for a photo,
+    /// 30 minutes for no photo, and 30 seconds when asking failed.
     func avatar(_ chatId: Int?) -> NSImage? {
         guard let chatId else { return nil }
-        if !avatarLoading.contains(chatId), Date().timeIntervalSince(avatarAskedAt[chatId] ?? .distantPast) > 6 * 3600 {
+        if !avatarLoading.contains(chatId), Date() >= avatarNextAsk[chatId] ?? .distantPast {
             avatarLoading.insert(chatId)
             Task { @MainActor in await self.loadAvatar(chatId) } // after this view update, never during it
         }
@@ -422,15 +435,27 @@ final class Store: ObservableObject {
 
     func loadAvatar(_ chatId: Int) async {
         avatarLoading.insert(chatId)
+        // Only an answer waits long. A failure (no token yet, a timeout, the daemon restarting) used to
+        // wait 6 hours too, so a photo the daemon had by then still showed initials all afternoon.
+        var wait: TimeInterval = 30
         defer {
             avatarLoading.remove(chatId)
-            avatarAskedAt[chatId] = Date()
+            avatarNextAsk[chatId] = Date().addingTimeInterval(wait)
         }
-        guard let req = await request("/ui/avatars/\(chatId)"),
-              let got = try? await URLSession.shared.data(for: req),
-              (got.1 as? HTTPURLResponse)?.statusCode == 200,
-              let image = NSImage(data: got.0) else { return } // no photo, an older daemon, or offline: initials stay
-        avatars[chatId] = image
+        guard var req = await request("/ui/avatars/\(chatId)") else { return }
+        req.timeoutInterval = 30 // it may wait behind other chats' Telegram fetches
+        guard let (data, resp) = try? await Store.avatarSession.data(for: req) else { return }
+        switch (resp as? HTTPURLResponse)?.statusCode {
+        case 200:
+            guard let image = NSImage(data: data) else { return }
+            avatars[chatId] = image
+            wait = 6 * 3600
+        case 404:
+            // No photo, or none fetched yet. The daemon keeps its own answer, so asking again is cheap.
+            wait = 30 * 60
+        default:
+            return
+        }
     }
 
     /// Snapshots render at once, so they load every avatar on screen first.
@@ -580,7 +605,12 @@ final class Store: ObservableObject {
     /// resumes it. One flash for the lot; it stops at the first one that fails.
     func setListening(_ nicknames: [String], on: Bool, label: String) async {
         guard !nicknames.isEmpty else { return }
-        for n in nicknames { pendingListen[n] = on }
+        var flips: [String: Int] = [:]
+        for n in nicknames {
+            pendingListen[n] = on
+            listenFlips[n, default: 0] += 1
+            flips[n] = listenFlips[n]
+        }
         var failed: String?
         for n in nicknames {
             guard let req = await request("/ui/contacts", method: "POST", body: ["nickname": n, "autoReply": on]) else {
@@ -615,20 +645,29 @@ final class Store: ObservableObject {
             show("Paused \(label): new messages there aren\u{2019}t passed to Claude.", ok: true)
         }
         await poll()
-        for n in nicknames { pendingListen[n] = nil }
+        // Unless the switch was flipped again meanwhile: the last flip's own call clears it after its poll.
+        for (n, flip) in flips where listenFlips[n] == flip { pendingListen[n] = nil }
     }
 
-    /// Shows a line under the header for 6 seconds, and reads it out with VoiceOver.
+    /// How many times each chat's listen switch was flipped, so only the last flip ends its pendingListen.
+    private var listenFlips: [String: Int] = [:]
+
+    private var flashCount = 0
+
+    /// Shows a line over the bottom of the panel for 6 seconds, and reads it out with VoiceOver.
     private func show(_ text: String, ok: Bool = true) {
         flash = text
         flashOK = ok
+        flashCount += 1
+        let shown = flashCount
         NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
             .announcement: text,
             .priority: NSAccessibilityPriorityLevel.high.rawValue,
         ])
         Task {
             try? await Task.sleep(for: .seconds(6))
-            if flash == text { flash = nil }
+            // Only this flash's own timer clears it: the same text shown again gets its full 6 seconds.
+            if flashCount == shown { flash = nil }
         }
     }
 
@@ -901,12 +940,40 @@ let snapshotExpandMode = ProcessInfo.processInfo.environment["SNAPSHOT_EXPAND"]
 let snapshotExpandApprovals = ["1", "approvals"].contains(snapshotExpandMode)
 let snapshotExpandRecent = ["1", "recent"].contains(snapshotExpandMode)
 
-/// Whether a draft runs past the 4 lines an approval card shows (about 55 characters a line), so
-/// the card offers Show all. Nothing in the panel opens on hover: hovering past it shouldn't
-/// make the panel jump.
+/// Whether a draft runs past the 4 lines an approval card shows, guessed from its length (about 55
+/// characters a line), so the card offers Show all. The card also measures (TextCut): a line of
+/// wide letters, emoji or CJK holds far fewer, and this guess alone left such drafts cut off with
+/// no Show all. Nothing in the panel opens on hover: hovering past it shouldn't make the panel jump.
 func isLongDraft(_ text: String) -> Bool {
     text.split(separator: "\n", omittingEmptySubsequences: false)
         .reduce(0) { $0 + max(1, ($1.count + 54) / 55) } > 4
+}
+
+/// True when a text cut to a few lines lost some: TextCut reports it, the approval card collects it.
+struct TextCutKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+/// Behind a line-limited Text: lays the same text out in full at the width it is given and reports
+/// (TextCutKey) whether that is taller than the space the limited one got.
+struct TextCut: View {
+    let text: String
+    let font: Font
+    let lineSpacing: CGFloat
+
+    var body: some View {
+        GeometryReader { cut in
+            Text(verbatim: text).font(font).lineSpacing(lineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: cut.size.width, alignment: .topLeading)
+                .hidden()
+                .background(GeometryReader { full in
+                    Color.clear.preference(key: TextCutKey.self, value: full.size.height > cut.size.height + 1)
+                })
+        }
+        .accessibilityHidden(true)
+    }
 }
 /// `SNAPSHOT_PAGE=contacts` renders the Contacts tab and `SNAPSHOT_PAGE=away` the Away tab;
 /// `SNAPSHOT_OPEN=<nickname>` opens that contact. On Home, `SNAPSHOT_SECTION=listening` or `sent`
@@ -1725,6 +1792,33 @@ struct Setting<Content: View>: View {
 
 // MARK: - Panel
 
+struct PanelHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+/// Keeps the menu bar panel's window as tall as the panel, its top edge where it is (under the menu
+/// bar). SwiftUI does this itself in an app built with the macOS 26 SDK, and then this does nothing.
+/// With an older SDK (and SwiftUI before macOS 26) the window kept the height it opened with: a
+/// shorter panel then floated mid-screen in a see-through frame, and a taller one was cut off.
+struct WindowFitter: NSViewRepresentable {
+    let height: CGFloat
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let height = height
+        // After this layout pass: the window may not have taken its own size yet.
+        DispatchQueue.main.async {
+            guard height > 0, let window = view.window, window.isVisible else { return }
+            let content = window.contentRect(forFrameRect: window.frame)
+            guard abs(content.height - height) > 0.5 else { return }
+            let target = NSRect(x: content.minX, y: content.maxY - height, width: content.width, height: height)
+            window.setFrame(window.frameRect(forContentRect: target), display: true)
+        }
+    }
+}
+
 enum PanelPage: Int { case home = 1, contacts, away }
 
 /// What Home shows under its tiles: one section at a time, so the panel stays short.
@@ -1747,6 +1841,8 @@ struct PanelView: View {
     @State private var query = ""
     @State private var filter: ContactFilter = .all
     @FocusState private var searchFocused: Bool
+    /// The panel's own height, for WindowFitter.
+    @State private var panelHeight: CGFloat = 0
 
     private var p: Palette { Palette(scheme) }
 
@@ -1761,10 +1857,11 @@ struct PanelView: View {
                 if page == .contacts { contactTools }
                 if let text = store.state?.update?.banner { updateBanner(text) }
                 if let text = store.versionMismatch { Banner(icon: "triangle-alert", tone: .warn, text: text) }
-                if let flash = store.flash { flashBanner(flash) }
             }
             .padding(.horizontal, 18).padding(.top, 18).padding(.bottom, 12)
             middle
+                .overlay(alignment: .bottom) { flashToast }
+                .animation(.easeOut(duration: 0.15), value: store.flash)
             footer
                 .padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 12)
         }
@@ -1773,6 +1870,9 @@ struct PanelView: View {
         // MenuBarExtra sizes its window to the content's minimum height, and a ScrollView's is 0;
         // pin it to the ideal height instead (the content's, capped by the frame above).
         .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { g in Color.clear.preference(key: PanelHeightKey.self, value: g.size.height) })
+        .onPreferenceChange(PanelHeightKey.self) { h in MainActor.assumeIsolated { panelHeight = h } }
+        .background(WindowFitter(height: panelHeight))
         .foregroundStyle(p.fg)
         .background(PanelBackground())
         .background(shortcuts)
@@ -1803,7 +1903,14 @@ struct PanelView: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let state = store.state, store.reachable {
+            // Once the daemon has answered, a failed poll (a restart, an update, waking from sleep) keeps
+            // the last state on screen under a banner. Swapping in the offline card dropped everything
+            // typed or opened here: an unsaved away message, an open contact, a nickname being typed.
+            if let state = store.state {
+                if !store.reachable {
+                    Banner(icon: "unplug", tone: .bad, text: store.problem ?? "The daemon isn\u{2019}t answering.",
+                           bold: "Not up to date")
+                }
                 if let err = state.configError { Banner(icon: "triangle-alert", tone: .bad, text: err) }
                 switch page {
                 case .home: home(state)
@@ -1951,15 +2058,29 @@ struct PanelView: View {
                 }, selected: filter.rawValue) { v in filter = ContactFilter(rawValue: v) ?? .all }
                 Spacer(minLength: 0)
             }
-            Text(verbatim: "\(contacts.count) saved \u{00B7} Claude may listen to \(listening) \u{00B7} changes save to config.json at once")
-                .font(.system(size: 11)).foregroundStyle(p.fg3).lineLimit(1)
+            // Wraps rather than cuts off when the counts grow.
+            Text(verbatim: "\(contacts.count) saved \u{00B7} Claude may listen to \(listening) \u{00B7} edits save to config.json")
+                .font(.system(size: 11)).foregroundStyle(p.fg3)
+                .fixedSize(horizontal: false, vertical: true)
+                .help("Every change here is written to config.json at once")
         }
     }
 
-    /// What just happened: a green check when it worked, a red warning when it didn't.
-    private func flashBanner(_ text: String) -> some View {
-        Banner(icon: store.flashOK ? "circle-check" : "triangle-alert", tone: store.flashOK ? .good : .bad, text: text)
+    /// What just happened: a green check when it worked, a red warning when it didn't. It floats over
+    /// the bottom of the list: a line pushed in above the list moved every row under the pointer, so
+    /// the next click could land on another chat's switch. A click dismisses it.
+    @ViewBuilder private var flashToast: some View {
+        if let flash = store.flash {
+            Button { store.flash = nil } label: {
+                Banner(icon: store.flashOK ? "circle-check" : "triangle-alert", tone: store.flashOK ? .good : .bad, text: flash)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.regularMaterial))
+                    .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+            .padding(.horizontal, 18).padding(.bottom, 8)
             .transition(.opacity)
+        }
     }
 
     /// A newer tgmcp, or the update running: Update… asks first, then the daemon and this app restart.
@@ -1980,8 +2101,10 @@ struct PanelView: View {
             FooterButton(icon: "search", title: "Updates", help: "tgmcp \(Store.appVersion): check for a newer release") {
                 Task { await store.checkForUpdates() }
             }
-            Text("Esc closes \u{00B7} \u{2318}1\u{2013}3 tabs \u{00B7} \u{2318}F find")
+            // Short enough to fit beside three buttons; the tabs' own tooltips name ⌘1–3.
+            Text("\u{2318}F find \u{00B7} Esc closes")
                 .font(.system(size: 10)).foregroundStyle(p.fg3).lineLimit(1).minimumScaleFactor(0.8)
+                .help("\u{2318}F finds a contact, \u{2318}1\u{2013}3 switch tabs, Esc closes the panel")
             Spacer(minLength: 4)
             FooterButton(icon: "power", title: "Quit", help: "Quit the menu bar app (the daemon keeps running)") { NSApp.terminate(nil) }
         }
@@ -2131,7 +2254,10 @@ struct ApprovalCard: View {
 
     private var p: Palette { Palette(scheme) }
     private var busy: Bool { store.busy.contains(item.id) }
-    private var long: Bool { isLongDraft(item.text) || isLongDraft(item.previousText ?? "") }
+    /// A bubble measured its text as cut off at 4 lines (TextCut). Only ever set: once open, the
+    /// bubbles show everything and can't tell any more.
+    @State private var cut = false
+    private var long: Bool { cut || isLongDraft(item.text) || isLongDraft(item.previousText ?? "") }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2190,6 +2316,10 @@ struct ApprovalCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onPreferenceChange(TextCutKey.self) { lost in
+            guard lost else { return }
+            MainActor.assumeIsolated { cut = true }
+        }
         .help(item.isEdit ? "The message as the chat sees it now, and the exact new text"
               : item.isDelete ? "The message Claude wants to delete for everyone"
               : item.isCreate ? "The chat Claude wants to create: type, name, username and discussion group"
@@ -2207,6 +2337,7 @@ struct ApprovalCard: View {
             .lineSpacing(2)
             .lineLimit(expanded ? nil : 4)
             .fixedSize(horizontal: false, vertical: true)
+            .background { if !expanded { TextCut(text: text, font: .system(size: 12), lineSpacing: 2) } }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10).padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(fill))
@@ -2268,12 +2399,21 @@ struct ApprovalCard: View {
     }
 
     @ViewBuilder private func sendChoices(_ p: Palette) -> some View {
-        Button(busy ? "Sending\u{2026}" : "Send, ask next time") { decide(remember: "requireApproval") }
+        Button { decide(remember: "requireApproval") } label: { sendLabel("Send, ask next time") }
             .buttonStyle(Pill(tint: p.orange, wide: true))
             .help("Send now. Future messages to this chat wait for you too (Ask every time).")
-        Button(busy ? "Sending\u{2026}" : "Send, always allow") { decide(remember: "autoSend") }
+        Button { decide(remember: "autoSend") } label: { sendLabel("Send, always allow") }
             .buttonStyle(Pill(tint: .white, fill: Palette.greenFill, wide: true))
             .help("Send now and trust this chat: future messages send without asking")
+    }
+
+    /// "Sending…" over the label, which keeps its width: shorter labels let both buttons fit on one
+    /// row, so ViewThatFits rearranged them (and the card shrank) mid-click.
+    private func sendLabel(_ title: String) -> some View {
+        Text(verbatim: title)
+            .opacity(busy ? 0 : 1)
+            .overlay { if busy { Text("Sending\u{2026}").lineLimit(1).fixedSize() } }
+            .accessibilityLabel(Text(verbatim: busy ? "Sending\u{2026}" : title))
     }
 
     /// Deny, and Send for a chat that has a rule (a new chat's two ways to send are in its box above).
@@ -2946,6 +3086,11 @@ struct AwayEditor: View {
     @State private var typed: AwayFields
     /// What the daemon has saved as far as this tab knows: as loaded, then as last sent. Save sends only what differs.
     @State private var saved: AwayFields
+    /// The schedule the fields were loaded from. Save names it: the daemon otherwise changes whichever
+    /// schedule it shows at that moment, another one once the clock crosses into its hours.
+    @State private var schedule: String?
+    /// The switch as just flipped, until the save is done: it doesn't spring back while the request is out.
+    @State private var switching: Bool?
 
     init(away: UiAway, name: String?, footer: String) {
         self.away = away
@@ -2953,6 +3098,7 @@ struct AwayEditor: View {
         self.footer = footer
         _typed = State(initialValue: AwayFields(away))
         _saved = State(initialValue: AwayFields(away))
+        _schedule = State(initialValue: away.primary)
     }
 
     private var p: Palette { Palette(scheme) }
@@ -2972,7 +3118,7 @@ struct AwayEditor: View {
                 if isSnapshot {
                     SnapshotSwitch(on: away.enabled, tint: Palette.greenFill)
                 } else {
-                    Toggle(isOn: Binding(get: { away.enabled }, set: { toggle($0) })) { Text("Reply while I\u{2019}m away") }
+                    Toggle(isOn: Binding(get: { switching ?? away.enabled }, set: { toggle($0) })) { Text("Reply while I\u{2019}m away") }
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .tint(Palette.greenFill)
@@ -3048,7 +3194,11 @@ struct AwayEditor: View {
 
     private func toggle(_ on: Bool) {
         guard on != away.enabled, !busy else { return }
-        Task { await store.saveAway(["enabled": on]) }
+        switching = on
+        Task {
+            _ = await store.saveAway(["enabled": on]) // polls before it returns, so away.enabled is the daemon's answer
+            switching = nil
+        }
     }
 
     private func save() {
@@ -3058,6 +3208,7 @@ struct AwayEditor: View {
         if sent.from != saved.from { change["from"] = sent.from }
         if sent.until != saved.until { change["until"] = sent.until }
         if sent.message != saved.message { change["message"] = sent.message }
+        if let schedule, !change.isEmpty { change["schedule"] = schedule }
         if sent.quiet != saved.quiet, let q = Away.quiet(sent.quiet) { change["quietMinutes"] = q }
         guard !change.isEmpty else { return }
         Task {
@@ -3289,6 +3440,8 @@ enum IconPreview {
 final class PageAlarm {
     private var player: AVAudioPlayer?
     private var panel: NSPanel?
+    /// Shows the pages, and measures them for fit().
+    private var host: NSHostingController<AnyView>?
 
     func update(ringing: [UiPage], store: Store) {
         guard !ringing.isEmpty else {
@@ -3308,7 +3461,7 @@ final class PageAlarm {
         let showing = panel.isVisible
         // SwiftUI lays the new pages out on the next pass; size the panel to them after that.
         DispatchQueue.main.async {
-            Self.fit(panel)
+            self.fit(panel)
             if !showing {
                 panel.center()
                 panel.orderFrontRegardless()
@@ -3318,14 +3471,23 @@ final class PageAlarm {
 
     /// The panel follows its content: taller for another page, shorter when one is acked, and
     /// never taller than the screen. The top edge stays put, so the buttons don't jump.
-    static func fit(_ panel: NSPanel) {
-        guard let content = panel.contentView else { return }
+    /// SwiftUI measures the pages itself (sizeThatFits). The hosting view's fittingSize, used before,
+    /// was 0 in an app built with the macOS 15 SDK running on macOS 26: the panel had no height, so
+    /// the alarm rang with nothing on screen. Never less than `minHeight`, whatever the measure says.
+    private func fit(_ panel: NSPanel) {
+        guard let host else { return }
         let screen = (panel.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
-        let size = NSSize(width: PageAlarmView.width, height: min(content.fittingSize.height, screen - 40))
+        let ideal = host.sizeThatFits(in: CGSize(width: PageAlarmView.width, height: 10_000)).height
+        let size = NSSize(width: PageAlarmView.width, height: min(max(ideal, PageAlarmView.minHeight), screen - 40))
         let current = panel.contentRect(forFrameRect: panel.frame).size
         guard abs(current.height - size.height) > 0.5 || abs(current.width - size.width) > 0.5 else { return }
         var frame = panel.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         frame.origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - frame.height)
+        // Growing down from a centred panel can pass the bottom of the screen, hiding the last page's
+        // Ack: move up instead (it is never taller than the screen, above).
+        if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            frame.origin.y = max(frame.origin.y, visible.minY + 20)
+        }
         panel.setFrame(frame, display: true)
     }
 
@@ -3346,15 +3508,21 @@ final class PageAlarm {
             backing: .buffered, defer: false)
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
+        // A titled window shows the three window buttons, greyed out here (it can't close, minimise or
+        // zoom: Ack is the way out), over the top of the bell. Hide them.
+        for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            panel.standardWindowButton(kind)?.isHidden = true
+        }
         panel.isFloatingPanel = true
         panel.level = .screenSaver
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = true
-        // The panel is sized by fit(), not by the hosting view, which would only ever grow it.
-        let host = NSHostingView(rootView: PageAlarmView().environmentObject(store))
+        // The panel is sized by fit(), not by the hosting controller, which would only ever grow it.
+        let host = NSHostingController(rootView: AnyView(PageAlarmView().environmentObject(store)))
         host.sizingOptions = []
-        panel.contentView = host
+        self.host = host
+        panel.contentView = host.view
         return panel
     }
 }
@@ -3389,6 +3557,8 @@ enum AlarmTone {
 
 struct PageAlarmView: View {
     static let width: CGFloat = 420
+    /// The panel is never shorter: the bell and the first page's Ack stay on screen even if measuring fails.
+    static let minHeight: CGFloat = 260
     /// More than this and the rest wait behind "+N more": the panel has to fit a laptop screen.
     static let maxCards = 3
 

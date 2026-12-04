@@ -20,6 +20,13 @@ import { TARGETS, TRAY_EXE, archiveName, repoSlug, type Target } from '../src/sh
 export { TARGETS, TRAY_EXE, archiveName, repoSlug }
 export type { Target }
 
+/**
+ * The oldest macOS SDK a release's menu bar app may be linked against. On macOS 26 an app built with
+ * an older SDK keeps SwiftUI's old MenuBarExtra behaviour: the panel's window stays as tall as it
+ * opened, so a shorter panel floats mid-screen in a see-through frame. build.sh refuses older.
+ */
+export const MENUBAR_MIN_SDK = '26'
+
 /** The body of CHANGELOG.md's "## <version>" section (up to the next "## "). */
 export function changelogSection(changelog: string, version: string): string {
   const lines = changelog.split('\n')
@@ -113,7 +120,7 @@ async function main() {
   let app: string | undefined
   if (targets.some(t => t.os === 'darwin')) {
     console.log('menu bar app (universal)')
-    app = run(join(root, 'menubar', 'build.sh'), [], { env: { ARCHS: 'arm64 x86_64', OUT: join(work, 'app'), VERSION: version } }).split('\n').at(-1)!
+    app = run(join(root, 'menubar', 'build.sh'), [], { env: { ARCHS: 'arm64 x86_64', OUT: join(work, 'app'), VERSION: version, MIN_SDK: MENUBAR_MIN_SDK } }).split('\n').at(-1)!
   }
 
   for (const t of targets) {

@@ -77,7 +77,7 @@ public class PresenterTests
         var s = Fixtures.DemoState();
         var idle = s.Sessions[0] with { Id = "s_idle0000", Watches = [] };
 
-        Assert.Equal(["s_api-serv", "s_web-app "], Presenter.Listening(s with { Sessions = [.. s.Sessions, idle] }).Select(x => x.Id));
+        Assert.Equal(["s_apiserve", "s_webapppi"], Presenter.Listening(s with { Sessions = [.. s.Sessions, idle] }).Select(x => x.Id));
     }
 
     [Fact]

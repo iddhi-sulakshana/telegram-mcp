@@ -38,7 +38,8 @@ const daemon = await createDaemon({ paths, port, telegram: tg, log: () => {} })
 function session(label: string) {
   const c = new DaemonClient({
     target: () => ({ url: `ws://127.0.0.1:${port}/bridge`, token: daemon.token }),
-    sessionId: `s_${label.padEnd(8, 'x').slice(0, 8)}`,
+    // The daemon takes only s_ and 8 lowercase letters or digits from a hello (a desk's d_ id comes from --desk).
+    sessionId: `s_${label.toLowerCase().replace(/[^a-z0-9]/g, '').padEnd(8, 'x').slice(0, 8)}`,
     label,
     channel: false,
     log: () => {},

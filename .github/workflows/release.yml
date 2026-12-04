@@ -62,8 +62,11 @@ jobs:
 
   build:
     # macOS, because the macOS archives include the menu bar app. Bun cross-compiles the rest.
+    # macos-26, for Xcode 26's SDK: on macOS 26 a menu bar app linked against an older SDK keeps
+    # SwiftUI's old MenuBarExtra behaviour, so its panel stops following its content and floats
+    # mid-screen. release.ts has build.sh refuse an older SDK.
     needs: tray
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

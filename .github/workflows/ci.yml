@@ -34,11 +34,13 @@ jobs:
         timeout-minutes: 10
 
   menubar:
-    # The SwiftUI menu bar app builds on macOS only.
-    runs-on: macos-15
+    # The SwiftUI menu bar app builds on macOS only, on the SDK releases use (see release.yml's build job).
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - run: ./menubar/build.sh
+        env:
+          MIN_SDK: '26'
