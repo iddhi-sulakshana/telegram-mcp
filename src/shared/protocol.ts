@@ -281,6 +281,12 @@ export interface UiAway {
   active: boolean
   nextChange: string | null
   preview: string
+  /**
+   * The id of the schedule `from`, `until`, `message` and `preview` come from (primarySchedule), null
+   * with no schedules. An app that edits those fields sends it back as `schedule`, so a save changes
+   * the schedule it showed even when the daemon would show another one by then.
+   */
+  primary: string | null
   /** The id of the schedule replying now, and when its window ends. */
   current: string | null
   currentUntil: string | null

@@ -161,27 +161,9 @@ struct UiAway: Decodable, Equatable {
     let nextChange: String?
     /// The saved message as it goes out: {name} filled in, footer added.
     let preview: String
-    /// The schedule replying now, by id. Nil while none is, and from a daemon older than schedules.
-    let current: String?
-    /// Every schedule. Missing from a daemon older than schedules (it has the one window above).
-    let schedules: [UiAwaySchedule]?
-
-    /// The schedule `from`, `until` and `message` are shown from, as the daemon picks it (primarySchedule
-    /// in src/shared/away.ts: the one replying now, else the first switched on, else the first), matched by
-    /// its fields. Nil from a daemon older than schedules.
-    var shownSchedule: String? {
-        let same = (schedules ?? []).filter { $0.from == from && $0.until == until && $0.message == message }
-        return (same.first { $0.id == current } ?? same.first { $0.enabled } ?? same.first)?.id
-    }
-}
-
-/// One away schedule, as much of it as this app reads.
-struct UiAwaySchedule: Decodable, Equatable {
-    let id: String
-    let enabled: Bool
-    let from: String
-    let until: String
-    let message: String
+    /// The schedule `from`, `until` and `message` come from, by id (the daemon's primarySchedule). Save
+    /// sends it back. Nil from a daemon older than 1.3.1: Save then names none, as before.
+    let primary: String?
 }
 
 /// A release newer than the daemon (UpdateView.latest in src/update/checker.ts).
@@ -3116,7 +3098,7 @@ struct AwayEditor: View {
         self.footer = footer
         _typed = State(initialValue: AwayFields(away))
         _saved = State(initialValue: AwayFields(away))
-        _schedule = State(initialValue: away.shownSchedule)
+        _schedule = State(initialValue: away.primary)
     }
 
     private var p: Palette { Palette(scheme) }
