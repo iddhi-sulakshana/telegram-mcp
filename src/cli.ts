@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline/promises'
 import { ensureHome } from './shared/files'
-import { ask } from './shared/prompt'
+import { ask, askSecret } from './shared/prompt'
 import { getPaths, getPort } from './shared/paths'
 import { FileSecretStore, loadCredentials, openSecretStore, readToken, readUiToken, saveCredentials } from './shared/secrets'
 import { ConfigStore, type Config } from './shared/config'
@@ -348,7 +348,8 @@ async function login(askCredentials: boolean) {
     prompts: {
       phone: () => ask('Phone number (international format, e.g. +94771234567): '),
       code: () => ask('Login code (sent to your Telegram app): '),
-      password: () => ask('Two-step verification password: '),
+      // Ctrl-C: quit, as a terminal would, rather than a stack trace.
+      password: () => askSecret('Two-step verification password (hidden as you type): ').catch(() => process.exit(130)),
     },
     log: m => console.log(m),
   })
