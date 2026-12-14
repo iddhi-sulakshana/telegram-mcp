@@ -3,6 +3,12 @@
 Each release's section here becomes its "What's new" on GitHub. Add the next one as
 `## <version>` before tagging (see [Releasing](README.md#releasing)).
 
+## Unreleased
+
+- **A session Telegram ended says so**: when Telegram sees the login key on two connections at once (an old socket it still thought open, after a network change), it ends the session for good with `AUTH_KEY_DUPLICATED`. The daemon took that for a network hiccup and retried every minute, showing "connecting" for days. It now stops, shows logged out (red) with the reason, and asks for `tgmcp login`.
+- **`tgmcp login` recovers that session**: login reused `session.db` and failed with the same `AUTH_KEY_DUPLICATED`, so the dead session had to be moved aside by hand. Login now throws a session Telegram ended away and signs in on a fresh one.
+- **The two-step password is hidden as you type**: `tgmcp login` showed it on screen, where it stayed in the terminal's scrollback. Nothing typed at that prompt is printed now; Ctrl-C quits.
+
 ## 1.3.2
 
 - **`telegram_read_messages` pages back through the whole chat**: `beforeId` only ever reached the newest `limit` messages: a page before them came back short, then empty, so older history couldn't be read (a chat going back to July 2025 stopped at September 2026). Each page now starts at `beforeId`, in forum topics too.
