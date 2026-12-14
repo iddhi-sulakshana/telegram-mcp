@@ -47,6 +47,32 @@ describe('askSecret', () => {
     expect(t.printed()).not.toContain('sec')
   })
 
+  test('an escape key split across chunks, or with keys after it in its chunk, is skipped alone', async () => {
+    const t = terminal()
+    const answer = askSecret('Password: ', t.io)
+    t.input.write('ab')
+    t.input.write('\u001b')
+    t.input.write('[D')
+    t.input.write('c\u001b[1;5Cd\u001bOAe\r')
+    expect(await answer).toBe('abcde')
+  })
+
+  test('input that ends without Enter gives what was typed', async () => {
+    const t = terminal(false)
+    const answer = askSecret('Password: ', t.io)
+    t.input.end('piped secret')
+    expect(await answer).toBe('piped secret')
+  })
+
+  test('input that ends empty, or has already ended, cancels instead of hanging', async () => {
+    const t = terminal(false)
+    const first = askSecret('Password: ', t.io)
+    t.input.end()
+    await expect(first).rejects.toThrow('Input ended')
+    // mtcute asks again after a wrong password: that must not wait forever either.
+    await expect(askSecret('Password: ', t.io)).rejects.toThrow('Input ended')
+  })
+
   test('piped input (no terminal) reads one line', async () => {
     const t = terminal(false)
     const answer = askSecret('Password: ', t.io)

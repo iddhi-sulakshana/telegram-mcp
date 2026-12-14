@@ -348,7 +348,7 @@ async function login(askCredentials: boolean) {
     prompts: {
       phone: () => ask('Phone number (international format, e.g. +94771234567): '),
       code: () => ask('Login code (sent to your Telegram app): '),
-      // Ctrl-C: quit, as a terminal would, rather than a stack trace.
+      // Ctrl-C, or the input ended: quit, as a terminal would, rather than a stack trace.
       password: () => askSecret('Two-step verification password (hidden as you type): ').catch(() => process.exit(130)),
     },
     log: m => console.log(m),
