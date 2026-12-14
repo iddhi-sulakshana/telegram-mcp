@@ -6,6 +6,7 @@ Each release's section here becomes its "What's new" on GitHub. Add the next one
 ## Unreleased
 
 - **A session Telegram ended says so**: when Telegram sees the login key on two connections at once (an old socket it still thought open, after a network change), it ends the session for good with `AUTH_KEY_DUPLICATED`. The daemon took that for a network hiccup and retried every minute, showing "connecting" for days. It now stops, shows logged out (red) with the reason, and asks for `tgmcp login`.
+- **`tgmcp login` recovers that session**: login reused `session.db` and failed with the same `AUTH_KEY_DUPLICATED`, so the dead session had to be moved aside by hand. Login now throws a session Telegram ended away and signs in on a fresh one.
 
 ## 1.3.2
 

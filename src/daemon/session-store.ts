@@ -163,7 +163,7 @@ function sealRows(path: string, key: Buffer, rows: KeyRow[]): void {
   })
 }
 
-function removeSession(path: string): void {
+export function removeSession(path: string): void {
   for (const f of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) rmSync(f, { force: true })
 }
 

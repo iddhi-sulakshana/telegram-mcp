@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline/promises'
 import { ensureHome } from './shared/files'
+import { ask } from './shared/prompt'
 import { getPaths, getPort } from './shared/paths'
 import { FileSecretStore, loadCredentials, openSecretStore, readToken, readUiToken, saveCredentials } from './shared/secrets'
 import { ConfigStore, type Config } from './shared/config'
@@ -333,17 +334,25 @@ async function login(askCredentials: boolean) {
   }
 
   const { TelegramClient } = await import('@mtcute/bun')
-  const { openSessionStorage } = await import('./daemon/session-store')
-  // fresh: a session.db whose key is gone can't be used, so start over instead of failing.
-  const storage = await openSessionStorage(paths.session, secrets, { fresh: true, log: m => console.log(m) })
-  const tg = new TelegramClient({ apiId: creds.apiId, apiHash: creds.apiHash, storage, updates: false })
-  const me = await tg.start({
-    phone: () => tg.input('Phone number (international format, e.g. +94771234567): '),
-    code: () => tg.input('Login code (sent to your Telegram app): '),
-    password: () => tg.input('Two-step verification password: '),
+  const { openSessionStorage, removeSession } = await import('./daemon/session-store')
+  const { signIn } = await import('./login')
+  const { apiId, apiHash } = creds
+  const me = await signIn({
+    open: async () => {
+      // fresh: a session.db whose key is gone can't be used, so start over instead of failing.
+      const storage = await openSessionStorage(paths.session, secrets, { fresh: true, log: m => console.log(m) })
+      return new TelegramClient({ apiId, apiHash, storage, updates: false })
+    },
+    discard: () => removeSession(paths.session),
+    // Our own prompts, not tg.input(): its readline stays open until start() returns.
+    prompts: {
+      phone: () => ask('Phone number (international format, e.g. +94771234567): '),
+      code: () => ask('Login code (sent to your Telegram app): '),
+      password: () => ask('Two-step verification password: '),
+    },
+    log: m => console.log(m),
   })
   console.log(`Logged in as ${me.displayName}${me.username ? ` (@${me.username})` : ''}.`)
-  await tg.destroy()
   ensureHome(paths) // tighten the new session files to 0600
 
   try {
