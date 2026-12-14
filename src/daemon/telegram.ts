@@ -191,15 +191,30 @@ function markedFromTlPeer(p: tl.TypePeer): number {
 const LOGGED_OUT = new Set([
   'AUTH_KEY_UNREGISTERED',
   'AUTH_KEY_INVALID',
+  // The same key was on two connections at once (an old socket the server still thought was
+  // open, after a network change): Telegram kills the key for good, so retrying never helps.
+  'AUTH_KEY_DUPLICATED',
   'SESSION_REVOKED',
   'SESSION_EXPIRED',
   'USER_DEACTIVATED',
   'USER_DEACTIVATED_BAN',
 ])
 
-function isLoggedOutError(e: unknown): boolean {
+function rpcText(e: unknown): string | null {
   const text = (e as { text?: unknown })?.text
-  return typeof text === 'string' && LOGGED_OUT.has(text)
+  return typeof text === 'string' ? text : null
+}
+
+/** Telegram has ended this session: only `tgmcp login` brings it back. */
+export function isLoggedOutError(e: unknown): boolean {
+  const text = rpcText(e)
+  return text !== null && LOGGED_OUT.has(text)
+}
+
+/** What status shows for a logged-out error: the generic line, or why, when the cause isn't obvious. */
+function loggedOutMessage(e: unknown, generic: string): string {
+  if (rpcText(e) !== 'AUTH_KEY_DUPLICATED') return generic
+  return 'Telegram ended this session: it was used on two connections at once (AUTH_KEY_DUPLICATED). Run `tgmcp login`.'
 }
 
 /** Retrying can't fix these: the api_id/api_hash themselves are wrong. */
@@ -244,6 +259,8 @@ export interface MtcuteOptions {
   sleepGapMs?: number
   /** Give up on mtcute's own reconnect and rebuild the client after this long without a connection. */
   stuckMs?: number
+  /** Makes each client. Tests pass a fake; the daemon uses the real one. */
+  createClient?: (params: ConstructorParameters<typeof TelegramClient>[0]) => TelegramClient
 }
 
 /**
@@ -270,7 +287,7 @@ export class MtcuteTelegram implements TelegramPort {
   readonly #o: Required<MtcuteOptions>
 
   constructor(opts: MtcuteOptions) {
-    this.#o = { tickMs: 30_000, sleepGapMs: 90_000, stuckMs: 90_000, ...opts }
+    this.#o = { tickMs: 30_000, sleepGapMs: 90_000, stuckMs: 90_000, createClient: p => new TelegramClient(p), ...opts }
   }
 
   state(): TelegramState {
@@ -361,7 +378,7 @@ export class MtcuteTelegram implements TelegramPort {
       }
       this.#setPhase('connecting')
       this.#notConnectedSince ??= Date.now()
-      const client = new TelegramClient({
+      const client = this.#o.createClient({
         apiId: creds.apiId,
         apiHash: creds.apiHash,
         storage,
@@ -395,7 +412,7 @@ export class MtcuteTelegram implements TelegramPort {
       } catch (e) {
         if (isLoggedOutError(e)) {
           await this.#teardown()
-          this.#setPhase('logged_out', { me: null, lastError: 'Not logged in (or the session was revoked). Run `tgmcp login`.' })
+          this.#setPhase('logged_out', { me: null, lastError: loggedOutMessage(e, 'Not logged in (or the session was revoked). Run `tgmcp login`.') })
           return
         }
         if (isBadCredentialsError(e)) {
@@ -466,7 +483,7 @@ export class MtcuteTelegram implements TelegramPort {
     } catch (e) {
       if (isLoggedOutError(e)) {
         await this.#teardown()
-        this.#setPhase('logged_out', { me: null, lastError: 'Session revoked. Run `tgmcp login`.' })
+        this.#setPhase('logged_out', { me: null, lastError: loggedOutMessage(e, 'Session revoked. Run `tgmcp login`.') })
         return
       }
       this.#pingFailures++
